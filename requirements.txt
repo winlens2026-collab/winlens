@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+python-multipart
+cloudinary
+requests
+Pillow
+psycopg2-binary
+razorpay
+boto3
