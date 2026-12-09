@@ -28,7 +28,7 @@ app = FastAPI(title="WinLens Backend")
 
 ALLOWED_ORIGINS = [
     o.strip()
-    for o in os.environ.get("ALLOWED_ORIGINS", "https://winlens.online,https://www.winlens.online").split(",")
+    for o in os.environ.get("ALLOWED_ORIGINS", "https://winlens.online,https://www.winlens.online,https://admin.aswinkaral6369.workers.dev").split(",")
     if o.strip()
 ]
 app.add_middleware(
