@@ -1,5 +1,6 @@
 import os
 import uuid
+import re
 import io
 import time
 import hashlib
@@ -591,7 +592,8 @@ def create_event(
 ):
     if auth["sub"] != studio_id:
         raise HTTPException(status_code=403, detail="Unauthorized studio access")
-    event_id = f"event_{uuid.uuid4().hex[:16]}"
+    slug = re.sub(r"[^a-z0-9]+", "-", event_name.strip().lower()).strip("-")[:24] or "event"
+    event_id = f"{slug}-{uuid.uuid4().hex[:6]}"
     cloudinary_prefix = f"todostudio_events/{event_id}"
     hashed_client_pw = hash_password(client_password)
     collection_id = rekognition_create_collection(event_id)
@@ -1202,7 +1204,7 @@ def client_login(email: str = Form(...), password: str = Form(...)):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name, client_password FROM events WHERE LOWER(client_email)=%s",
+        "SELECT id, name, client_password FROM events WHERE LOWER(TRIM(client_email))=%s",
         (email,)
     )
     event = cursor.fetchone()
