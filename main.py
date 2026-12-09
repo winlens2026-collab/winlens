@@ -3,34 +3,53 @@ import uuid
 import io
 import time
 import hashlib
+import datetime
+from typing import Optional
+from urllib.parse import urlparse
+
+import bcrypt
+import jwt
+import requests as http_requests
 from PIL import Image
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 import cloudinary
 import cloudinary.api
 import cloudinary.uploader
+import cloudinary.utils
 import psycopg2
 from psycopg2 import IntegrityError
+from psycopg2.pool import ThreadedConnectionPool
 import razorpay
 import boto3
 from botocore.exceptions import ClientError
 
 app = FastAPI(title="WinLens Backend")
 
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "https://winlens.online,https://www.winlens.online").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # ==========================================
-# WINLENS BUSINESS LOGIC CONFIG
+# WINLENS BUSINESS LOGIC & SECURITY CONFIG
 # ==========================================
 FREE_PHOTO_LIMIT = 150
-# ==========================================
-
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+JWT_SECRET = os.environ.get("JWT_SECRET", "")
+if len(JWT_SECRET) < 32:
+    raise RuntimeError("JWT_SECRET env variable must be set (32+ chars)")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_DAYS = 7
+DEVELOPER_CODE = os.environ.get("DEVELOPER_CODE", "")
+ADMIN_SECRET_KEY = os.environ.get("ADMIN_KEY", "")
 
 # --- AWS REKOGNITION SETUP ---
 AWS_ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY_ID", "")
@@ -43,19 +62,125 @@ rekognition_client = boto3.client(
     aws_secret_access_key=AWS_SECRET_KEY,
     region_name=AWS_REGION,
 )
-# ------------------------------
 
 # --- RAZORPAY SETUP ---
 RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "")
 RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "")
 razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-# ----------------------
 
+
+# ==========================================
+# PASSWORD HASHING & JWT HELPERS
+# ==========================================
+def validate_password_length(plain_password: str):
+    if len(plain_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password must be 72 characters or fewer.")
+
+def hash_password(plain_password: str) -> str:
+    validate_password_length(plain_password)
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(plain_password.encode("utf-8"), salt).decode("utf-8")
+
+
+def verify_password(plain_password: str, stored_password: str) -> tuple[bool, bool]:
+    """
+    Returns (is_valid, needs_rehash).
+    Supports both bcrypt hashes and legacy plaintext passwords so existing users aren't locked out.
+    """
+    if not stored_password:
+        return False, False
+    if stored_password.startswith("$2b$") or stored_password.startswith("$2a$"):
+        try:
+            valid = bcrypt.checkpw(plain_password.encode("utf-8"), stored_password.encode("utf-8"))
+            return valid, False
+        except Exception:
+            return False, False
+    # Legacy plaintext fallback -> auto-upgrade on successful login
+    return plain_password == stored_password, True
+
+
+def create_access_token(subject: str, role: str, extra: Optional[dict] = None) -> str:
+    payload = {
+        "sub": subject,
+        "role": role,
+        "iat": datetime.datetime.now(datetime.timezone.utc),
+        "exp": datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=JWT_EXPIRY_DAYS),
+    }
+    if extra:
+        payload.update(extra)
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def decode_token(authorization: Optional[str] = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid authentication token")
+
+
+def require_studio(payload: dict = Depends(decode_token)) -> dict:
+    if payload.get("role") != "studio":
+        raise HTTPException(status_code=403, detail="Studio access required")
+    return payload
+
+
+def require_client_or_studio(payload: dict = Depends(decode_token)) -> dict:
+    if payload.get("role") not in ("client", "studio"):
+        raise HTTPException(status_code=403, detail="Access denied")
+    return payload
+
+
+# ==========================================
+# DATABASE SETUP & HELPERS
+# ==========================================
+_db_pool = None
+
+class PooledConn:
+    """Wraps a pooled psycopg2 connection so .close() returns it to the pool."""
+    def __init__(self, pool, conn):
+        self._pool = pool
+        self._conn = conn
+        self._closed = False
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+    def commit(self):
+        return self._conn.commit()
+    def rollback(self):
+        return self._conn.rollback()
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            self._pool.putconn(self._conn)
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 def get_db_connection():
+    global _db_pool
     if not DATABASE_URL:
         raise Exception("DATABASE_URL is not set!")
-    return psycopg2.connect(DATABASE_URL)
+    if _db_pool is None:
+        _db_pool = ThreadedConnectionPool(minconn=1, maxconn=15, dsn=DATABASE_URL)
+    conn = _db_pool.getconn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.close()
+    except Exception:
+        _db_pool.putconn(conn, close=True)
+        conn = _db_pool.getconn()
+    return PooledConn(_db_pool, conn)
 
 
 def init_db():
@@ -65,7 +190,6 @@ def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # FIX: Added plan_expiry
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS studios (
             id TEXT PRIMARY KEY,
@@ -103,6 +227,36 @@ def init_db():
             FOREIGN KEY(event_id) REFERENCES events(id)
         )
     ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS event_photos (
+            id TEXT PRIMARY KEY,
+            event_id TEXT,
+            photo_url TEXT,
+            photo_hash TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(event_id, photo_hash)
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS photo_favorites (
+            id TEXT PRIMARY KEY,
+            event_id TEXT,
+            photo_url TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(event_id, photo_url)
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS payment_orders (
+            order_id TEXT PRIMARY KEY,
+            studio_id TEXT NOT NULL,
+            plan_duration TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            status TEXT DEFAULT 'created',
+            payment_id TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     conn.commit()
 
     for stmt in [
@@ -113,13 +267,7 @@ def init_db():
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
-        """CREATE TABLE IF NOT EXISTS event_photos (
-            id TEXT PRIMARY KEY,
-            event_id TEXT,
-            photo_url TEXT,
-            photo_hash TEXT,
-            UNIQUE(event_id, photo_hash)
-        )""",
+        "ALTER TABLE event_photos ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
     ]:
         try:
             cursor.execute(stmt)
@@ -127,16 +275,40 @@ def init_db():
         except Exception:
             conn.rollback()
 
-    try:
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_event_photos_hash ON event_photos(event_id, photo_hash)")
-        conn.commit()
-    except Exception:
-        conn.rollback()
+    for idx_stmt in [
+        "CREATE INDEX IF NOT EXISTS idx_event_photos_hash ON event_photos(event_id, photo_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_photo_favorites_event ON photo_favorites(event_id)",
+    ]:
+        try:
+            cursor.execute(idx_stmt)
+            conn.commit()
+        except Exception:
+            conn.rollback()
 
     conn.close()
 
 
 init_db()
+
+
+def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
+    """Checks if a Pro plan has expired and downgrades it to free automatically."""
+    cursor.execute("SELECT plan_type, plan_expiry FROM studios WHERE id = %s", (studio_id,))
+    row = cursor.fetchone()
+    if not row:
+        return "free"
+    plan_type, plan_expiry = row[0] or "free", row[1]
+    if plan_type == "pro" and plan_expiry is not None:
+        cursor.execute("SELECT CURRENT_TIMESTAMP > %s", (plan_expiry,))
+        expired = cursor.fetchone()[0]
+        if expired:
+            cursor.execute(
+                "UPDATE studios SET plan_type = 'free', plan_expiry = NULL WHERE id = %s",
+                (studio_id,)
+            )
+            conn.commit()
+            return "free"
+    return plan_type
 
 
 def compute_photo_hash(file_bytes: bytes) -> str:
@@ -170,10 +342,9 @@ def compress_image(file_bytes: bytes, max_bytes: int = 4500000) -> bytes:
 # ==========================================
 # AWS REKOGNITION HELPER FUNCTIONS
 # ==========================================
-
 def rekognition_create_collection(event_id: str) -> str:
     collection_id = f"winlens_{event_id}".replace("-", "_")
-    for attempt in range(3):
+    for _ in range(3):
         try:
             rekognition_client.create_collection(CollectionId=collection_id)
             return collection_id
@@ -188,9 +359,8 @@ def rekognition_create_collection(event_id: str) -> str:
 
 
 def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list:
-    import requests as req
     try:
-        img_data = req.get(image_url, timeout=15).content
+        img_data = http_requests.get(image_url, timeout=15, allow_redirects=False).content
         img_data = compress_image(img_data)
     except Exception as e:
         print(f"Image download failed: {e}")
@@ -239,29 +409,25 @@ def rekognition_delete_collection(collection_id: str):
 
 
 # ==========================================
-# STUDIO API ROUTES
+# STUDIO AUTH & PROFILE ROUTES
 # ==========================================
-DEVELOPER_CODE = os.environ.get("DEVELOPER_CODE", "")
-
-
 @app.post("/api/studio/register")
-async def register_studio(
-    name: str = Form(...), email: str = Form(...), password: str = Form(...),
-    cloud_name: str = Form(...), api_key: str = Form(...), api_secret: str = Form(...),
+def register_studio(
+    name: str = Form(...),
+    email: str = Form(...),
+    password: str = Form(...),
+    cloud_name: str = Form(...),
+    api_key: str = Form(...),
+    api_secret: str = Form(...),
     developer_code: str = Form(default="")
 ):
-    # முன்னாடி, பின்னாடி இருக்கிற Space-ஐ ஆட்டோமேட்டிக்கா அழிச்சிடும்!
     cloud_name = cloud_name.strip()
     api_key = api_key.strip()
     api_secret = api_secret.strip()
+    email = email.strip().lower()
 
-    # Cloudinary credentials validate பண்றோம்
     try:
-        cloudinary.config(
-            cloud_name=cloud_name,
-            api_key=api_key,
-            api_secret=api_secret
-        )
+        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
         cloudinary.api.ping()
     except Exception:
         raise HTTPException(
@@ -269,55 +435,165 @@ async def register_studio(
             detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
         )
 
-    plan = "pro" if developer_code == DEVELOPER_CODE else "free"
+    plan = "pro" if (DEVELOPER_CODE and developer_code == DEVELOPER_CODE) else "free"
+    hashed_pw = hash_password(password)
     conn = get_db_connection()
     cursor = conn.cursor()
     studio_id = f"studio_{uuid.uuid4().hex[:8]}"
     try:
         cursor.execute(
             "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0)",
-            (studio_id, name, email, password, cloud_name, api_key, api_secret, plan)
+            (studio_id, name.strip(), email, hashed_pw, cloud_name, api_key, api_secret, plan)
         )
         conn.commit()
         return {"status": "success", "studio_id": studio_id}
     except IntegrityError:
+        conn.rollback()
         raise HTTPException(status_code=400, detail="Email already exists")
     finally:
         conn.close()
 
 
 @app.post("/api/studio/login")
-async def studio_login(email: str = Form(...), password: str = Form(...)):
+def studio_login(email: str = Form(...), password: str = Form(...)):
+    email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, name, plan_type FROM studios WHERE email=%s AND password=%s", (email, password))
+    cursor.execute(
+        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') FROM studios WHERE LOWER(email)=%s",
+        (email,)
+    )
     studio = cursor.fetchone()
-    conn.close()
     if not studio:
+        conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"status": "success", "studio_id": studio[0], "studio_name": studio[1], "plan_type": studio[2]}
+
+    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str = studio
+    is_valid, needs_rehash = verify_password(password, stored_pw)
+    if not is_valid:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if needs_rehash:
+        cursor.execute("UPDATE studios SET password = %s WHERE id = %s", (hash_password(password), studio_id))
+        conn.commit()
+
+    active_plan = check_and_sync_plan(cursor, conn, studio_id)
+    conn.close()
+
+    token = create_access_token(studio_id, "studio", {"name": studio_name})
+    return {
+        "status": "success",
+        "access_token": token,
+        "studio_id": studio_id,
+        "studio_name": studio_name,
+        "plan_type": active_plan,
+        "photos_uploaded": photos_uploaded or 0,
+        "free_limit": FREE_PHOTO_LIMIT,
+        "plan_expiry": expiry_str if active_plan == "pro" else None,
+    }
 
 
-@app.get("/api/studio/events/{studio_id}")
-async def get_studio_events(studio_id: str):
+@app.get("/api/studio/me")
+def get_studio_me(auth: dict = Depends(require_studio)):
+    studio_id = auth["sub"]
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, name, client_email FROM events WHERE studio_id=%s", (studio_id,))
+    active_plan = check_and_sync_plan(cursor, conn, studio_id)
+    cursor.execute(
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') FROM studios WHERE id = %s",
+        (studio_id,)
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Studio not found")
+    return {
+        "status": "success",
+        "studio_id": studio_id,
+        "studio_name": row[0],
+        "plan_type": active_plan,
+        "photos_uploaded": row[1] or 0,
+        "free_limit": FREE_PHOTO_LIMIT,
+        "plan_expiry": row[2] if active_plan == "pro" else None,
+    }
+
+
+@app.post("/api/studio/change-password")
+def change_studio_password(
+    current_password: str = Form(...),
+    new_password: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    studio_id = auth["sub"]
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT password FROM studios WHERE id = %s", (studio_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Studio not found")
+    is_valid, _ = verify_password(current_password, row[0])
+    if not is_valid:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    cursor.execute("UPDATE studios SET password = %s WHERE id = %s", (hash_password(new_password), studio_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Password updated successfully."}
+
+
+# ==========================================
+# STUDIO EVENTS & UPLOAD ROUTES
+# ==========================================
+@app.get("/api/studio/events/{studio_id}")
+def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
+    if auth["sub"] != studio_id:
+        raise HTTPException(status_code=403, detail="Unauthorized studio access")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT e.id, e.name, e.client_email,
+               (SELECT COUNT(*) FROM event_photos ep WHERE ep.event_id = e.id) AS photo_count,
+               (SELECT COUNT(*) FROM photo_favorites pf WHERE pf.event_id = e.id) AS fav_count
+        FROM events e WHERE e.studio_id=%s
+        ORDER BY e.id DESC
+        """,
+        (studio_id,)
+    )
     events = cursor.fetchall()
     conn.close()
     return {
         "status": "success",
-        "events": [{"id": e[0], "name": e[1], "client_email": e[2]} for e in events]
+        "events": [
+            {
+                "id": e[0],
+                "name": e[1],
+                "client_email": e[2],
+                "photo_count": e[3] or 0,
+                "fav_count": e[4] or 0,
+            }
+            for e in events
+        ]
     }
 
 
 @app.post("/api/studio/create-event")
-async def create_event(
-    studio_id: str = Form(...), event_name: str = Form(...),
-    client_email: str = Form(...), client_password: str = Form(...)
+def create_event(
+    studio_id: str = Form(...),
+    event_name: str = Form(...),
+    client_email: str = Form(...),
+    client_password: str = Form(...),
+    auth: dict = Depends(require_studio)
 ):
-    event_id = f"event_{uuid.uuid4().hex[:8]}"
+    if auth["sub"] != studio_id:
+        raise HTTPException(status_code=403, detail="Unauthorized studio access")
+    event_id = f"event_{uuid.uuid4().hex[:16]}"
     cloudinary_prefix = f"todostudio_events/{event_id}"
+    hashed_client_pw = hash_password(client_password)
     collection_id = rekognition_create_collection(event_id)
 
     conn = get_db_connection()
@@ -325,18 +601,234 @@ async def create_event(
     try:
         cursor.execute(
             "INSERT INTO events (id, studio_id, name, client_email, client_password, cloudinary_prefix, collection_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            (event_id, studio_id, event_name, client_email, client_password, cloudinary_prefix, collection_id)
+            (event_id, studio_id, event_name.strip(), client_email.strip().lower(), hashed_client_pw, cloudinary_prefix, collection_id)
         )
         conn.commit()
         return {"status": "success", "event_id": event_id}
     except IntegrityError:
+        conn.rollback()
         raise HTTPException(status_code=400, detail="Client email already used")
     finally:
         conn.close()
 
 
+@app.post("/api/studio/rename-event")
+def rename_event(
+    event_id: str = Form(...),
+    event_name: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT studio_id FROM events WHERE id = %s", (event_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Event not found")
+    if row[0] != auth["sub"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    cursor.execute("UPDATE events SET name = %s WHERE id = %s", (event_name.strip(), event_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "event_name": event_name.strip()}
+
+
+@app.post("/api/studio/reset-client-password")
+def reset_client_password(
+    event_id: str = Form(...),
+    new_password: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT studio_id FROM events WHERE id = %s", (event_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Event not found")
+    if row[0] != auth["sub"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    cursor.execute("UPDATE events SET client_password = %s WHERE id = %s", (hash_password(new_password), event_id))
+    conn.commit()
+    conn.close()
+    return {"status": "success", "message": "Client password updated"}
+
+
+# --- DIRECT BROWSER-TO-CLOUDINARY SIGNED UPLOAD ---
+@app.post("/api/studio/upload-signature")
+def get_upload_signature(
+    event_id: str = Form(...),
+    photo_hash: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+            SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.id, s.photos_uploaded
+            FROM events e JOIN studios s ON e.studio_id = s.id
+            WHERE e.id = %s
+        ''', (event_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        prefix, c_name, a_key, a_secret, studio_id, photos_uploaded = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
+
+        # Duplicate check before uploading to Cloudinary
+        cursor.execute(
+            "SELECT photo_url FROM event_photos WHERE event_id=%s AND photo_hash=%s",
+            (event_id, photo_hash)
+        )
+        existing = cursor.fetchone()
+        if existing:
+            return {"status": "duplicate", "url": existing[0]}
+
+        active_plan = check_and_sync_plan(cursor, conn, studio_id)
+        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT:
+            raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+
+        timestamp = int(time.time())
+        params_to_sign = {"folder": prefix, "timestamp": timestamp}
+        signature = cloudinary.utils.api_sign_request(params_to_sign, a_secret)
+
+        return {
+            "status": "success",
+            "cloud_name": c_name,
+            "api_key": a_key,
+            "timestamp": timestamp,
+            "signature": signature,
+            "folder": prefix,
+        }
+    finally:
+        conn.close()
+
+
+def is_valid_event_cloudinary_url(photo_url: str, cloud_name: str, prefix: str) -> bool:
+    try:
+        parsed = urlparse(photo_url)
+        if parsed.scheme != "https" or parsed.hostname != "res.cloudinary.com":
+            return False
+        expected_prefix = f"/{cloud_name}/image/upload/"
+        if not parsed.path.startswith(expected_prefix):
+            return False
+        if f"/{prefix}/" not in parsed.path:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+@app.post("/api/studio/register-photo")
+def register_uploaded_photo(
+    event_id: str = Form(...),
+    photo_url: str = Form(...),
+    photo_hash: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+            SELECT e.collection_id, e.cloudinary_prefix, s.id, s.cloud_name
+            FROM events e JOIN studios s ON e.studio_id = s.id
+            WHERE e.id = %s
+        ''', (event_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        collection_id, prefix, studio_id, cloud_name = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
+
+        # SSRF protection: ensure URL strictly belongs to this studio's Cloudinary & event folder
+        if not is_valid_event_cloudinary_url(photo_url, cloud_name, prefix):
+            raise HTTPException(status_code=400, detail="Invalid Cloudinary photo URL for this event")
+
+        # Sync plan expiry BEFORE any INSERT so conn.commit() inside check_and_sync_plan never commits an uncounted photo
+        active_plan = check_and_sync_plan(cursor, conn, studio_id)
+
+        # Atomic duplicate check BEFORE incrementing counter or indexing faces
+        cursor.execute(
+            """
+            INSERT INTO event_photos (id, event_id, photo_url, photo_hash)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (event_id, photo_hash) DO NOTHING
+            RETURNING id
+            """,
+            (uuid.uuid4().hex, event_id, photo_url, photo_hash)
+        )
+        inserted = cursor.fetchone()
+        if not inserted:
+            cursor.execute(
+                "SELECT photo_url FROM event_photos WHERE event_id=%s AND photo_hash=%s",
+                (event_id, photo_hash)
+            )
+            existing = cursor.fetchone()
+            conn.commit()
+            return {
+                "status": "duplicate",
+                "url": existing[0] if existing else photo_url,
+                "faces_detected": 0
+            }
+        if active_plan == "free":
+            cursor.execute(
+                """
+                UPDATE studios
+                SET photos_uploaded = photos_uploaded + 1
+                WHERE id = %s AND photos_uploaded < %s
+                RETURNING photos_uploaded
+                """,
+                (studio_id, FREE_PHOTO_LIMIT)
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+        else:
+            cursor.execute(
+                "UPDATE studios SET photos_uploaded = photos_uploaded + 1 WHERE id = %s",
+                (studio_id,)
+            )
+
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"DB error: {e}")
+    finally:
+        conn.close()
+
+    faces_count = 0
+    try:
+        face_ids = rekognition_index_faces_from_url(collection_id, photo_url)
+        faces_count = len(face_ids)
+        if face_ids:
+            conn3 = get_db_connection()
+            cur3 = conn3.cursor()
+            for fid in face_ids:
+                cur3.execute(
+                    "INSERT INTO photo_faces (id, event_id, photo_url, face_id, photo_hash) VALUES (%s, %s, %s, %s, %s)",
+                    (uuid.uuid4().hex, event_id, photo_url, fid, photo_hash)
+                )
+            conn3.commit()
+            conn3.close()
+    except Exception as e:
+        print(f"Face indexing warning: {e}")
+
+    return {"status": "success", "url": photo_url, "faces_detected": faces_count}
+
+
+# --- LEGACY FALLBACK UPLOAD ROUTE ---
 @app.post("/api/studio/upload-photo")
-async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
+def upload_photo(
+    event_id: str = Form(...),
+    file: UploadFile = File(...),
+    auth: dict = Depends(require_studio)
+):
     conn = get_db_connection()
     cursor = conn.cursor()
 
@@ -344,7 +836,7 @@ async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
         cursor.execute('''
             SELECT e.cloudinary_prefix, e.collection_id,
                    s.cloud_name, s.api_key, s.api_secret,
-                   s.id, s.plan_type
+                   s.id
             FROM events e JOIN studios s ON e.studio_id = s.id
             WHERE e.id = %s
         ''', (event_id,))
@@ -353,10 +845,13 @@ async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
 
-        prefix, collection_id, c_name, a_key, a_secret, studio_id, plan_type = row
-        current_plan = plan_type or "free"
+        prefix, collection_id, c_name, a_key, a_secret, studio_id = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
 
-        file_bytes = await file.read()
+        current_plan = check_and_sync_plan(cursor, conn, studio_id)
+
+        file_bytes = file.file.read()
         photo_hash = compute_photo_hash(file_bytes)
 
         cursor.execute(
@@ -394,7 +889,6 @@ async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
             )
 
         conn.commit()
-
     except HTTPException:
         raise
     except Exception as e:
@@ -419,7 +913,6 @@ async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
             pass
         raise HTTPException(status_code=500, detail=f"Cloudinary upload failed: {e}")
 
-    # FIX: Safe Insert without ON CONFLICT to avoid DB constraint crashes
     try:
         conn4 = get_db_connection()
         cur4 = conn4.cursor()
@@ -455,7 +948,11 @@ async def upload_photo(event_id: str = Form(...), file: UploadFile = File(...)):
 
 
 @app.post("/api/studio/delete-photo")
-async def delete_single_photo(event_id: str = Form(...), photo_url: str = Form(...)):
+def delete_single_photo(
+    event_id: str = Form(...),
+    photo_url: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -469,23 +966,38 @@ async def delete_single_photo(event_id: str = Form(...), photo_url: str = Form(.
             raise HTTPException(status_code=404, detail="Event not found")
 
         prefix, c_name, a_key, a_secret, studio_id = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
 
-        start_index = photo_url.find(prefix)
-        if start_index == -1:
+        if not is_valid_event_cloudinary_url(photo_url, c_name, prefix):
             raise HTTPException(status_code=400, detail="Invalid photo URL for this event")
+        start_index = photo_url.find(prefix)
 
         public_id = photo_url[start_index:].rsplit('.', 1)[0]
 
         cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
         cloudinary.uploader.destroy(public_id)
 
-        cursor.execute("DELETE FROM photo_faces WHERE photo_url=%s", (photo_url,))
-        cursor.execute("DELETE FROM event_photos WHERE photo_url=%s", (photo_url,))
-        cursor.execute("UPDATE studios SET photos_uploaded = GREATEST(photos_uploaded - 1, 0) WHERE id = %s", (studio_id,))
+        cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
+        ev_col = cursor.fetchone()
+        cursor.execute("SELECT face_id FROM photo_faces WHERE event_id=%s AND photo_url=%s AND face_id IS NOT NULL", (event_id, photo_url))
+        face_ids_to_del = [r[0] for r in cursor.fetchall()]
+        if ev_col and ev_col[0] and face_ids_to_del:
+            try:
+                rekognition_client.delete_faces(CollectionId=ev_col[0], FaceIds=face_ids_to_del[:4096])
+            except Exception as re_err:
+                print(f"Rekognition delete_faces warning: {re_err}")
+
+        cursor.execute("DELETE FROM photo_faces WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        cursor.execute("DELETE FROM event_photos WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        if cursor.rowcount > 0:
+            cursor.execute("UPDATE studios SET photos_uploaded = GREATEST(photos_uploaded - 1, 0) WHERE id = %s", (studio_id,))
 
         conn.commit()
         return {"status": "success", "message": "Photo deleted successfully"}
-
+    except HTTPException:
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
@@ -493,8 +1005,26 @@ async def delete_single_photo(event_id: str = Form(...), photo_url: str = Form(.
         conn.close()
 
 
+@app.get("/api/studio/favorites/{event_id}")
+def get_event_favorites(event_id: str, auth: dict = Depends(require_studio)):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT studio_id, name FROM events WHERE id = %s", (event_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Event not found")
+    if row[0] != auth["sub"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    cursor.execute("SELECT photo_url FROM photo_favorites WHERE event_id = %s ORDER BY created_at DESC", (event_id,))
+    favs = [r[0] for r in cursor.fetchall()]
+    conn.close()
+    return {"status": "success", "event_name": row[1], "favorites": favs}
+
+
 @app.delete("/api/studio/events/{event_id}")
-async def delete_event(event_id: str):
+def delete_event(event_id: str, auth: dict = Depends(require_studio)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -508,11 +1038,10 @@ async def delete_event(event_id: str):
             raise HTTPException(status_code=404, detail="Event not found")
 
         collection_id, prefix, studio_id, c_name, a_key, a_secret = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
 
-        cursor.execute(
-            "SELECT COUNT(*) FROM event_photos WHERE event_id=%s",
-            (event_id,)
-        )
+        cursor.execute("SELECT COUNT(*) FROM event_photos WHERE event_id=%s", (event_id,))
         photo_count_row = cursor.fetchone()
         photos_in_event = photo_count_row[0] if photo_count_row else 0
 
@@ -531,6 +1060,7 @@ async def delete_event(event_id: str):
                 (photos_in_event, studio_id)
             )
 
+        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s", (event_id,))
         cursor.execute("DELETE FROM photo_faces WHERE event_id=%s", (event_id,))
         cursor.execute("DELETE FROM event_photos WHERE event_id=%s", (event_id,))
         cursor.execute("DELETE FROM events WHERE id=%s", (event_id,))
@@ -545,35 +1075,89 @@ async def delete_event(event_id: str):
         conn.close()
 
 
-# --- RAZORPAY PAYMENT ROUTES ---
+# ==========================================
+# RAZORPAY PAYMENT ROUTES (REPLAY & TAMPER SAFE)
+# ==========================================
 @app.post("/api/studio/create-order")
-async def create_payment_order(plan_type: str = Form(default="monthly")):
-    if plan_type == "yearly":
-        amount = 499900  # <--- 'if' kku ulla 4 space thalli irukkanum
-    else:
-        amount = 69900
-
+def create_payment_order(
+    plan_type: str = Form(default="monthly"),
+    auth: dict = Depends(require_studio)
+):
+    studio_id = auth["sub"]
+    clean_plan = "yearly" if plan_type == "yearly" else "monthly"
+    amount = 499900 if clean_plan == "yearly" else 69900
     order_data = {
         "amount": amount,
         "currency": "INR",
         "receipt": f"rcpt_{uuid.uuid4().hex[:8]}",
-        "payment_capture": 1
+        "payment_capture": 1,
+        "notes": {"studio_id": studio_id, "plan_duration": clean_plan}
     }
     try:
         payment_order = razorpay_client.order.create(data=order_data)
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO payment_orders (order_id, studio_id, plan_duration, amount, status) VALUES (%s, %s, %s, %s, 'created')",
+            (payment_order["id"], studio_id, clean_plan, amount)
+        )
+        conn.commit()
+        conn.close()
         return {"status": "success", "order_id": payment_order["id"], "amount": amount}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Razorpay Error: {str(e)}")
 
 
+def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
+    """Atomically redeems a paid order exactly once using the server-stored plan_duration."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT studio_id, plan_duration, status FROM payment_orders WHERE order_id = %s FOR UPDATE",
+            (order_id,)
+        )
+        order_row = cursor.fetchone()
+        if not order_row:
+            raise HTTPException(status_code=404, detail="Order not found")
+        db_studio_id, db_plan_duration, db_status = order_row
+        if db_studio_id != studio_id:
+            raise HTTPException(status_code=403, detail="Order does not belong to this studio")
+        if db_status == "paid":
+            return db_plan_duration  # already redeemed, idempotent & replay-safe
+
+        cursor.execute(
+            "UPDATE payment_orders SET status = 'paid', payment_id = %s WHERE order_id = %s AND status != 'paid'",
+            (payment_id, order_id)
+        )
+        interval = "1 year" if db_plan_duration == "yearly" else "1 month"
+        cursor.execute(
+            f"UPDATE studios SET plan_type = 'pro', plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+            (studio_id,)
+        )
+        conn.commit()
+        return db_plan_duration
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Order redemption error: {str(e)}")
+    finally:
+        conn.close()
+
+
 @app.post("/api/studio/verify-payment")
-async def verify_payment(
+def verify_payment(
     razorpay_order_id: str = Form(...),
     razorpay_payment_id: str = Form(...),
     razorpay_signature: str = Form(...),
     studio_id: str = Form(...),
-    plan_duration: str = Form(default="monthly") # FIX: Plan Duration Logic
+    plan_duration: str = Form(default="monthly"),
+    auth: dict = Depends(require_studio)
 ):
+    if auth["sub"] != studio_id:
+        raise HTTPException(status_code=403, detail="Unauthorized")
     try:
         razorpay_client.utility.verify_payment_signature({
             'razorpay_order_id': razorpay_order_id,
@@ -583,49 +1167,28 @@ async def verify_payment(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # FIX: Calculate expiry
-    interval = "1 year" if plan_duration == "yearly" else "1 month"
-    
-    cursor.execute(
-        f"UPDATE studios SET plan_type = 'pro', plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s", 
-        (studio_id,)
-    )
-    conn.commit()
-    conn.close()
-
-    return {"status": "success", "message": f"Upgraded to Pro ({plan_duration})!"}
+    redeemed_plan = _redeem_paid_order(razorpay_order_id, studio_id, razorpay_payment_id)
+    return {"status": "success", "message": f"Upgraded to Pro ({redeemed_plan})!"}
 
 
 @app.post("/api/studio/check-payment-status")
-async def check_payment_status(
+def check_payment_status(
     order_id: str = Form(...),
-    studio_id: str = Form(...)
+    studio_id: str = Form(...),
+    plan_duration: str = Form(default="monthly"),
+    auth: dict = Depends(require_studio)
 ):
+    if auth["sub"] != studio_id:
+        raise HTTPException(status_code=403, detail="Unauthorized")
     try:
         payments = razorpay_client.order.payments(order_id)
-        paid = any(p.get("status") == "captured" for p in payments.get("items", []))
-
-        if paid:
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
-            row = cursor.fetchone()
-
-            if row and row[0] != "pro":
-                cursor.execute(
-                    "UPDATE studios SET plan_type = 'pro', plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE id = %s",
-                    (studio_id,)
-                )
-                conn.commit()
-            conn.close()
-
+        captured = next((p for p in payments.get("items", []) if p.get("status") == "captured"), None)
+        if captured:
+            _redeem_paid_order(order_id, studio_id, captured.get("id", "captured"))
             return {"status": "success", "message": "Payment confirmed"}
-        else:
-            return {"status": "pending", "message": "Payment not yet captured"}
-
+        return {"status": "pending", "message": "Payment not yet captured"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Status check failed: {str(e)}")
 
@@ -634,65 +1197,153 @@ async def check_payment_status(
 # CLIENT & GUEST API ROUTES
 # ==========================================
 @app.post("/api/client/login")
-async def client_login(email: str = Form(...), password: str = Form(...)):
+def client_login(email: str = Form(...), password: str = Form(...)):
+    email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name FROM events WHERE client_email=%s AND client_password=%s",
-        (email, password)
+        "SELECT id, name, client_password FROM events WHERE LOWER(client_email)=%s",
+        (email,)
     )
     event = cursor.fetchone()
-    conn.close()
     if not event:
+        conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"status": "success", "event_id": event[0], "event_name": event[1]}
+
+    event_id, event_name, stored_pw = event
+    is_valid, needs_rehash = verify_password(password, stored_pw)
+    if not is_valid:
+        conn.close()
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if needs_rehash:
+        cursor.execute("UPDATE events SET client_password = %s WHERE id = %s", (hash_password(password), event_id))
+        conn.commit()
+
+    conn.close()
+    token = create_access_token(event_id, "client", {"event_name": event_name})
+    return {
+        "status": "success",
+        "access_token": token,
+        "event_id": event_id,
+        "event_name": event_name,
+    }
 
 
 @app.get("/api/client/all-photos/{event_id}")
-async def get_all_photos(event_id: str):
+def get_all_photos(event_id: str, auth: dict = Depends(require_client_or_studio)):
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT e.studio_id, e.name, e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.plan_type
+            FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s
+        ''', (event_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+
+        studio_id, event_name, prefix, c_name, a_key, a_secret, plan_type = row
+        if auth["role"] == "client" and auth["sub"] != event_id:
+            raise HTTPException(status_code=403, detail="Unauthorized event access")
+        if auth["role"] == "studio" and auth["sub"] != studio_id:
+            raise HTTPException(status_code=403, detail="Unauthorized studio access")
+
+        cursor.execute("SELECT photo_url FROM event_photos WHERE event_id = %s ORDER BY created_at DESC NULLS LAST", (event_id,))
+        photos = [r[0] for r in cursor.fetchall()]
+
+        if not photos:  # legacy fallback
+            cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
+            if plan_type in ('pro', 'developer'):
+                next_cursor = None
+                for _ in range(10):
+                    resources = cloudinary.api.resources(
+                        type="upload", prefix=prefix, max_results=500, next_cursor=next_cursor
+                    )
+                    photos.extend([r["secure_url"] for r in resources.get("resources", [])])
+                    next_cursor = resources.get("next_cursor")
+                    if not next_cursor:
+                        break
+            else:
+                resources = cloudinary.api.resources(type="upload", prefix=prefix, max_results=FREE_PHOTO_LIMIT)
+                photos = [r["secure_url"] for r in resources.get("resources", [])]
+
+        cursor.execute("SELECT photo_url FROM photo_favorites WHERE event_id = %s", (event_id,))
+        fav_set = {r[0] for r in cursor.fetchall()}
+    finally:
+        conn.close()
+
+    items = [{"url": url, "is_favorite": url in fav_set} for url in photos]
+    return {"status": "success", "event_name": event_name, "photos": photos, "items": items}
+
+
+@app.post("/api/client/toggle-favorite")
+def toggle_favorite(
+    event_id: str = Form(...),
+    photo_url: str = Form(...),
+    auth: dict = Depends(require_client_or_studio)
+):
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('''
-        SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.plan_type
-        FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s
-    ''', (event_id,))
+    try:
+        cursor.execute("SELECT studio_id FROM events WHERE id = %s", (event_id,))
+        ev_row = cursor.fetchone()
+        if not ev_row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        if auth["role"] == "client" and auth["sub"] != event_id:
+            raise HTTPException(status_code=403, detail="Unauthorized event access")
+        if auth["role"] == "studio" and auth["sub"] != ev_row[0]:
+            raise HTTPException(status_code=403, detail="Unauthorized studio access")
+
+        cursor.execute(
+            """
+            SELECT 1 FROM event_photos WHERE event_id = %s AND photo_url = %s
+            UNION
+            SELECT 1 FROM photo_faces WHERE event_id = %s AND photo_url = %s
+            LIMIT 1
+            """,
+            (event_id, photo_url, event_id, photo_url)
+        )
+        if not cursor.fetchone():
+            raise HTTPException(status_code=400, detail="Photo does not belong to this event")
+
+        cursor.execute(
+            "SELECT id FROM photo_favorites WHERE event_id = %s AND photo_url = %s",
+            (event_id, photo_url)
+        )
+        existing = cursor.fetchone()
+        if existing:
+            cursor.execute("DELETE FROM photo_favorites WHERE id = %s", (existing[0],))
+            conn.commit()
+            return {"status": "success", "is_favorite": False}
+        else:
+            cursor.execute(
+                "INSERT INTO photo_favorites (id, event_id, photo_url) VALUES (%s, %s, %s)",
+                (uuid.uuid4().hex, event_id, photo_url)
+            )
+            conn.commit()
+            return {"status": "success", "is_favorite": True}
+    finally:
+        conn.close()
+
+
+@app.get("/api/guest/event-info/{event_id}")
+def get_guest_event_info(event_id: str):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT e.name, s.name FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s",
+        (event_id,)
+    )
     row = cursor.fetchone()
     conn.close()
-
     if not row:
         raise HTTPException(status_code=404, detail="Event not found")
-
-    prefix, c_name, a_key, a_secret, plan_type = row
-    cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
-
-    photos = []
-
-    if plan_type in ('pro', 'developer'):
-        next_cursor = None
-        for _ in range(3):
-            resources = cloudinary.api.resources(
-                type="upload",
-                prefix=prefix,
-                max_results=500,
-                next_cursor=next_cursor
-            )
-            photos.extend([r["secure_url"] for r in resources.get("resources", [])])
-            next_cursor = resources.get("next_cursor")
-            if not next_cursor:
-                break
-    else:
-        resources = cloudinary.api.resources(
-            type="upload",
-            prefix=prefix,
-            max_results=FREE_PHOTO_LIMIT
-        )
-        photos = [r["secure_url"] for r in resources.get("resources", [])]
-
-    return {"status": "success", "photos": photos}
+    return {"status": "success", "event_name": row[0], "studio_name": row[1]}
 
 
 @app.post("/api/guest/search")
-async def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
+def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
@@ -702,8 +1353,9 @@ async def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)
         raise HTTPException(status_code=404, detail="Event or Collection not found")
     collection_id = row[0]
 
-    selfie_bytes = await selfie.read()
-
+    selfie_bytes = selfie.file.read(10 * 1024 * 1024 + 1)
+    if len(selfie_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Selfie image too large (max 10 MB)")
     matched_face_ids = rekognition_search_faces_by_image(collection_id, selfie_bytes)
 
     if not matched_face_ids:
@@ -730,17 +1382,16 @@ async def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)
 # ==========================================
 # ADMIN API ROUTES
 # ==========================================
-ADMIN_SECRET_KEY = os.environ.get("ADMIN_KEY", "winlens_admin_777")
+def verify_admin_key(key: str):
+    if not ADMIN_SECRET_KEY or key != ADMIN_SECRET_KEY:
+        raise HTTPException(status_code=401, detail="Invalid Admin Key")
 
 
 @app.get("/api/admin/studios")
-async def admin_get_studios(admin_key: str):
-    if admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-
+def admin_get_studios(admin_key: str):
+    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
-    # FIX: Expiry Date in API
     cursor.execute("""
         SELECT 
             id, name, email, plan_type, photos_uploaded, cloud_name, 
@@ -767,10 +1418,12 @@ async def admin_get_studios(admin_key: str):
 
 
 @app.post("/api/admin/update-plan")
-async def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), admin_key: str = Form(...)):
-    if admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-
+def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), admin_key: str = Form(...)):
+    plan_type = plan_type.strip().lower()
+    email = email.strip().lower()
+    if plan_type not in ("free", "pro", "developer"):
+        raise HTTPException(status_code=400, detail="plan_type must be free, pro or developer")
+    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -778,7 +1431,6 @@ async def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), 
             cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = NULL WHERE email = %s", (plan_type, email))
         else:
             cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s", (plan_type, email))
-            
         conn.commit()
         return {"status": "success"}
     except Exception as e:
@@ -789,13 +1441,11 @@ async def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), 
 
 
 @app.post("/api/admin/delete-studio")
-async def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)):
-    if admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-
+def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)):
+    email = email.strip().lower()
+    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
-
     try:
         cursor.execute("SELECT id FROM studios WHERE email = %s", (email,))
         row = cursor.fetchone()
@@ -808,6 +1458,7 @@ async def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)
 
         for ev in events:
             ev_id, coll_id = ev[0], ev[1]
+            cursor.execute("DELETE FROM photo_favorites WHERE event_id = %s", (ev_id,))
             cursor.execute("DELETE FROM photo_faces WHERE event_id = %s", (ev_id,))
             cursor.execute("DELETE FROM event_photos WHERE event_id = %s", (ev_id,))
             if coll_id:
@@ -815,7 +1466,6 @@ async def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)
 
         cursor.execute("DELETE FROM events WHERE studio_id = %s", (studio_id,))
         cursor.execute("DELETE FROM studios WHERE id = %s", (studio_id,))
-
         conn.commit()
         return {"status": "success", "message": "Studio and all related data deleted"}
     except Exception as e:
@@ -825,12 +1475,10 @@ async def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)
         conn.close()
 
 
-# --- FIX: SYNC PHOTO COUNT (COMBINED LOGIC) ---
 @app.post("/api/admin/sync-photo-count")
-async def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(...)):
-    if admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-
+def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(...)):
+    email = email.strip().lower()
+    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -851,11 +1499,7 @@ async def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(.
             (studio_id, studio_id)
         )
         actual_count = cursor.fetchone()[0]
-
-        cursor.execute(
-            "UPDATE studios SET photos_uploaded = %s WHERE id = %s",
-            (actual_count, studio_id)
-        )
+        cursor.execute("UPDATE studios SET photos_uploaded = %s WHERE id = %s", (actual_count, studio_id))
         conn.commit()
         return {"status": "success", "new_count": actual_count}
     except HTTPException:
@@ -867,12 +1511,9 @@ async def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(.
         conn.close()
 
 
-# --- FIX: SYNC ALL STUDIOS AT ONCE (COMBINED LOGIC) ---
 @app.post("/api/admin/sync-all-photo-counts")
-async def admin_sync_all_photo_counts(admin_key: str = Form(...)):
-    if admin_key != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-
+def admin_sync_all_photo_counts(admin_key: str = Form(...)):
+    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
