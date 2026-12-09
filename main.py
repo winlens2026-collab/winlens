@@ -1540,3 +1540,37 @@ def admin_sync_all_photo_counts(admin_key: str = Form(...)):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         conn.close()
+
+
+@app.get("/api/admin/studio-photos/{studio_id}")
+def admin_get_studio_photos(studio_id: str, admin_key: str):
+    verify_admin_key(admin_key)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT e.id, e.name, ep.photo_url
+            FROM events e
+            LEFT JOIN event_photos ep ON ep.event_id = e.id
+            WHERE e.studio_id = %s
+            ORDER BY e.id DESC
+            """,
+            (studio_id,)
+        )
+        rows = cursor.fetchall()
+        events_map = {}
+        all_photos = []
+        for eid, ename, purl in rows:
+            if eid not in events_map:
+                events_map[eid] = {"event_id": eid, "event_name": ename, "photos": []}
+            if purl:
+                events_map[eid]["photos"].append(purl)
+                all_photos.append(purl)
+        return {
+            "status": "success",
+            "events": list(events_map.values()),
+            "photos": all_photos
+        }
+    finally:
+        conn.close()
