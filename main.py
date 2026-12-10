@@ -1,4 +1,5 @@
 import os
+import hmac
 import re
 import uuid
 import io
@@ -428,8 +429,7 @@ def register_studio(
     email = email.strip().lower()
 
     try:
-        cloudinary.config(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
-        cloudinary.api.ping()
+        cloudinary.api.ping(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
     except Exception:
         raise HTTPException(
             status_code=400,
@@ -978,8 +978,7 @@ def delete_single_photo(
 
         public_id = photo_url[start_index:].rsplit('.', 1)[0]
 
-        cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
-        cloudinary.uploader.destroy(public_id)
+        cloudinary.uploader.destroy(public_id, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
 
         cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
         ev_col = cursor.fetchone()
@@ -1052,8 +1051,7 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
             rekognition_delete_collection(collection_id)
 
         try:
-            cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
-            cloudinary.api.delete_resources_by_prefix(prefix)
+            cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
         except Exception as e:
             print(f"Cloudinary cleanup warning for event {event_id}: {e}")
 
@@ -1256,19 +1254,22 @@ def get_all_photos(event_id: str, auth: dict = Depends(require_client_or_studio)
         photos = [r[0] for r in cursor.fetchall()]
 
         if not photos:  # legacy fallback
-            cloudinary.config(cloud_name=c_name, api_key=a_key, api_secret=a_secret)
             if plan_type in ('pro', 'developer'):
                 next_cursor = None
                 for _ in range(10):
                     resources = cloudinary.api.resources(
-                        type="upload", prefix=prefix, max_results=500, next_cursor=next_cursor
+                        type="upload", prefix=prefix, max_results=500, next_cursor=next_cursor,
+                        cloud_name=c_name, api_key=a_key, api_secret=a_secret
                     )
                     photos.extend([r["secure_url"] for r in resources.get("resources", [])])
                     next_cursor = resources.get("next_cursor")
                     if not next_cursor:
                         break
             else:
-                resources = cloudinary.api.resources(type="upload", prefix=prefix, max_results=FREE_PHOTO_LIMIT)
+                resources = cloudinary.api.resources(
+                    type="upload", prefix=prefix, max_results=FREE_PHOTO_LIMIT,
+                    cloud_name=c_name, api_key=a_key, api_secret=a_secret
+                )
                 photos = [r["secure_url"] for r in resources.get("resources", [])]
 
         cursor.execute("SELECT photo_url FROM photo_favorites WHERE event_id = %s", (event_id,))
@@ -1385,14 +1386,15 @@ def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
 # ==========================================
 # ADMIN API ROUTES
 # ==========================================
-def verify_admin_key(key: str):
-    if not ADMIN_SECRET_KEY or key != ADMIN_SECRET_KEY:
+def verify_admin_key(x_admin_key: str = Header(default="")):
+    if not ADMIN_SECRET_KEY or not hmac.compare_digest(
+        x_admin_key.encode("utf-8"), ADMIN_SECRET_KEY.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Invalid Admin Key")
 
 
-@app.get("/api/admin/studios")
-def admin_get_studios(admin_key: str):
-    verify_admin_key(admin_key)
+@app.get("/api/admin/studios", dependencies=[Depends(verify_admin_key)])
+def admin_get_studios():
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("""
@@ -1420,13 +1422,12 @@ def admin_get_studios(admin_key: str):
     return {"status": "success", "studios": result}
 
 
-@app.post("/api/admin/update-plan")
-def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), admin_key: str = Form(...)):
+@app.post("/api/admin/update-plan", dependencies=[Depends(verify_admin_key)])
+def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     plan_type = plan_type.strip().lower()
     email = email.strip().lower()
     if plan_type not in ("free", "pro", "developer"):
         raise HTTPException(status_code=400, detail="plan_type must be free, pro or developer")
-    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1443,10 +1444,9 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...), admin_
         conn.close()
 
 
-@app.post("/api/admin/delete-studio")
-def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)):
+@app.post("/api/admin/delete-studio", dependencies=[Depends(verify_admin_key)])
+def admin_delete_studio(email: str = Form(...)):
     email = email.strip().lower()
-    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1478,10 +1478,9 @@ def admin_delete_studio(email: str = Form(...), admin_key: str = Form(...)):
         conn.close()
 
 
-@app.post("/api/admin/sync-photo-count")
-def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(...)):
+@app.post("/api/admin/sync-photo-count", dependencies=[Depends(verify_admin_key)])
+def admin_sync_photo_count(email: str = Form(...)):
     email = email.strip().lower()
-    verify_admin_key(admin_key)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1514,9 +1513,8 @@ def admin_sync_photo_count(email: str = Form(...), admin_key: str = Form(...)):
         conn.close()
 
 
-@app.post("/api/admin/sync-all-photo-counts")
-def admin_sync_all_photo_counts(admin_key: str = Form(...)):
-    verify_admin_key(admin_key)
+@app.post("/api/admin/sync-all-photo-counts", dependencies=[Depends(verify_admin_key)])
+def admin_sync_all_photo_counts():
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -1542,9 +1540,8 @@ def admin_sync_all_photo_counts(admin_key: str = Form(...)):
         conn.close()
 
 
-@app.get("/api/admin/studio-photos/{studio_id}")
-def admin_get_studio_photos(studio_id: str, admin_key: str):
-    verify_admin_key(admin_key)
+@app.get("/api/admin/studio-photos/{studio_id}", dependencies=[Depends(verify_admin_key)])
+def admin_get_studio_photos(studio_id: str):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
