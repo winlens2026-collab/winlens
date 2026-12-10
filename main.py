@@ -4,16 +4,21 @@ import re
 import uuid
 import io
 import time
+import base64
 import hashlib
+import logging
 import datetime
+import threading
+from collections import defaultdict
 from typing import Optional
 from urllib.parse import urlparse
 
 import bcrypt
 import jwt
 import requests as http_requests
+from cryptography.fernet import Fernet
 from PIL import Image
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 import cloudinary
 import cloudinary.api
@@ -52,6 +57,76 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_DAYS = 7
 DEVELOPER_CODE = os.environ.get("DEVELOPER_CODE", "")
 ADMIN_SECRET_KEY = os.environ.get("ADMIN_KEY", "")
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("winlens")
+
+
+# ==========================================
+# CLOUDINARY SECRET ENCRYPTION & RATE LIMITER
+# ==========================================
+def _build_fernet() -> Fernet:
+    raw_key = os.environ.get("CLOUDINARY_ENC_KEY", "").strip()
+    if raw_key:
+        return Fernet(raw_key.encode("utf-8"))
+    derived = base64.urlsafe_b64encode(
+        hashlib.sha256(b"winlens-cloudinary-secret-v1:" + JWT_SECRET.encode("utf-8")).digest()
+    )
+    return Fernet(derived)
+
+
+_fernet = _build_fernet()
+ENC_SECRET_PREFIX = "enc:v1:"
+
+
+def encrypt_api_secret(secret: str) -> str:
+    if not secret:
+        return ""
+    if secret.startswith(ENC_SECRET_PREFIX):
+        return secret
+    return ENC_SECRET_PREFIX + _fernet.encrypt(secret.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_api_secret(stored: str) -> str:
+    if not stored:
+        return ""
+    if stored.startswith(ENC_SECRET_PREFIX):
+        return _fernet.decrypt(stored[len(ENC_SECRET_PREFIX):].encode("utf-8")).decode("utf-8")
+    return stored
+
+
+class RateLimiter:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._hits = defaultdict(list)
+
+    def check(self, bucket: str, key: str, limit: int, window_seconds: int):
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        full_key = f"{bucket}:{key}"
+        with self._lock:
+            recent = [t for t in self._hits[full_key] if t > cutoff]
+            if len(recent) >= limit:
+                self._hits[full_key] = recent
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many requests. Please wait a moment and try again."
+                )
+            recent.append(now)
+            self._hits[full_key] = recent
+
+
+rate_limiter = RateLimiter()
+
+
+def get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    x_real = request.headers.get("x-real-ip", "")
+    if x_real:
+        return x_real.strip()
+    return request.client.host if request.client else "unknown"
 
 # --- AWS REKOGNITION SETUP ---
 AWS_ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY_ID", "")
@@ -98,7 +173,7 @@ def verify_password(plain_password: str, stored_password: str) -> tuple[bool, bo
         except Exception:
             return False, False
     # Legacy plaintext fallback -> auto-upgrade on successful login
-    return plain_password == stored_password, True
+    return hmac.compare_digest(plain_password.encode("utf-8"), stored_password.encode("utf-8")), True
 
 
 def create_access_token(subject: str, role: str, extra: Optional[dict] = None) -> str:
@@ -287,6 +362,22 @@ def init_db():
         except Exception:
             conn.rollback()
 
+    # Encrypt any legacy plaintext Cloudinary api_secret rows on startup
+    try:
+        cursor.execute(
+            "SELECT id, api_secret FROM studios WHERE api_secret IS NOT NULL AND api_secret != '' AND api_secret NOT LIKE %s",
+            (f"{ENC_SECRET_PREFIX}%",)
+        )
+        for sid, raw_secret in cursor.fetchall():
+            cursor.execute(
+                "UPDATE studios SET api_secret = %s WHERE id = %s",
+                (encrypt_api_secret(raw_secret), sid)
+            )
+        conn.commit()
+    except Exception as enc_err:
+        conn.rollback()
+        logger.warning(f"API secret migration warning: {enc_err}")
+
     conn.close()
 
 
@@ -415,6 +506,7 @@ def rekognition_delete_collection(collection_id: str):
 # ==========================================
 @app.post("/api/studio/register")
 def register_studio(
+    request: Request,
     name: str = Form(...),
     email: str = Form(...),
     password: str = Form(...),
@@ -423,6 +515,12 @@ def register_studio(
     api_secret: str = Form(...),
     developer_code: str = Form(default="")
 ):
+    rate_limiter.check("register", get_client_ip(request), limit=5, window_seconds=300)
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 100:
+        raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     cloud_name = cloud_name.strip()
     api_key = api_key.strip()
     api_secret = api_secret.strip()
@@ -444,7 +542,7 @@ def register_studio(
     try:
         cursor.execute(
             "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0)",
-            (studio_id, name.strip(), email, hashed_pw, cloud_name, api_key, api_secret, plan)
+            (studio_id, clean_name, email, hashed_pw, cloud_name, api_key, encrypt_api_secret(api_secret), plan)
         )
         conn.commit()
         return {"status": "success", "studio_id": studio_id}
@@ -456,7 +554,8 @@ def register_studio(
 
 
 @app.post("/api/studio/login")
-def studio_login(email: str = Form(...), password: str = Form(...)):
+def studio_login(request: Request, email: str = Form(...), password: str = Form(...)):
+    rate_limiter.check("studio_login", get_client_ip(request), limit=10, window_seconds=60)
     email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -676,6 +775,7 @@ def get_upload_signature(
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
         prefix, c_name, a_key, a_secret, studio_id, photos_uploaded = row
+        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
@@ -801,7 +901,8 @@ def register_uploaded_photo(
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=f"DB error: {e}")
+        logger.exception("Database error")
+        raise HTTPException(status_code=500, detail="Database error occurred. Please try again.")
     finally:
         conn.close()
 
@@ -849,12 +950,15 @@ def upload_photo(
             raise HTTPException(status_code=404, detail="Event not found")
 
         prefix, collection_id, c_name, a_key, a_secret, studio_id = row
+        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
         current_plan = check_and_sync_plan(cursor, conn, studio_id)
 
-        file_bytes = file.file.read()
+        file_bytes = file.file.read(15 * 1024 * 1024 + 1)
+        if len(file_bytes) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Photo too large (max 15 MB)")
         photo_hash = compute_photo_hash(file_bytes)
 
         cursor.execute(
@@ -896,7 +1000,8 @@ def upload_photo(
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=f"DB error: {e}")
+        logger.exception("Database error")
+        raise HTTPException(status_code=500, detail="Database error occurred. Please try again.")
     finally:
         conn.close()
 
@@ -914,7 +1019,8 @@ def upload_photo(
             conn2.close()
         except Exception:
             pass
-        raise HTTPException(status_code=500, detail=f"Cloudinary upload failed: {e}")
+        logger.exception("Cloudinary upload failed")
+        raise HTTPException(status_code=500, detail="Photo upload failed. Please try again.")
 
     try:
         conn4 = get_db_connection()
@@ -969,6 +1075,7 @@ def delete_single_photo(
             raise HTTPException(status_code=404, detail="Event not found")
 
         prefix, c_name, a_key, a_secret, studio_id = row
+        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
@@ -1002,7 +1109,8 @@ def delete_single_photo(
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+        logger.exception("Delete failed")
+        raise HTTPException(status_code=500, detail="Delete failed. Please try again.")
     finally:
         conn.close()
 
@@ -1040,6 +1148,7 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
             raise HTTPException(status_code=404, detail="Event not found")
 
         collection_id, prefix, studio_id, c_name, a_key, a_secret = row
+        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
@@ -1071,7 +1180,8 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
 
@@ -1106,7 +1216,8 @@ def create_payment_order(
         conn.close()
         return {"status": "success", "order_id": payment_order["id"], "amount": amount}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Razorpay Error: {str(e)}")
+        logger.exception("Razorpay order creation failed")
+        raise HTTPException(status_code=500, detail="Payment initialization failed. Please try again.")
 
 
 def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
@@ -1143,7 +1254,8 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Order redemption error: {str(e)}")
+        logger.exception("Order redemption failed")
+        raise HTTPException(status_code=500, detail="Order redemption failed. Please contact support.")
     finally:
         conn.close()
 
@@ -1191,14 +1303,16 @@ def check_payment_status(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Status check failed: {str(e)}")
+        logger.exception("Payment status check failed")
+        raise HTTPException(status_code=500, detail="Payment status check failed. Please try again.")
 
 
 # ==========================================
 # CLIENT & GUEST API ROUTES
 # ==========================================
 @app.post("/api/client/login")
-def client_login(email: str = Form(...), password: str = Form(...)):
+def client_login(request: Request, email: str = Form(...), password: str = Form(...)):
+    rate_limiter.check("client_login", get_client_ip(request), limit=10, window_seconds=60)
     email = email.strip().lower()
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -1245,6 +1359,7 @@ def get_all_photos(event_id: str, auth: dict = Depends(require_client_or_studio)
             raise HTTPException(status_code=404, detail="Event not found")
 
         studio_id, event_name, prefix, c_name, a_key, a_secret, plan_type = row
+        a_secret = decrypt_api_secret(a_secret)
         if auth["role"] == "client" and auth["sub"] != event_id:
             raise HTTPException(status_code=403, detail="Unauthorized event access")
         if auth["role"] == "studio" and auth["sub"] != studio_id:
@@ -1386,7 +1501,8 @@ def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
 # ==========================================
 # ADMIN API ROUTES
 # ==========================================
-def verify_admin_key(x_admin_key: str = Header(default="")):
+def verify_admin_key(request: Request, x_admin_key: str = Header(default="")):
+    rate_limiter.check("admin", get_client_ip(request), limit=30, window_seconds=60)
     if not ADMIN_SECRET_KEY or not hmac.compare_digest(
         x_admin_key.encode("utf-8"), ADMIN_SECRET_KEY.encode("utf-8")
     ):
@@ -1439,7 +1555,8 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
         return {"status": "success"}
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
 
@@ -1473,7 +1590,8 @@ def admin_delete_studio(email: str = Form(...)):
         return {"status": "success", "message": "Studio and all related data deleted"}
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
 
@@ -1508,7 +1626,8 @@ def admin_sync_photo_count(email: str = Form(...)):
         raise
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
 
@@ -1535,7 +1654,8 @@ def admin_sync_all_photo_counts():
         return {"status": "success", "studios_updated": affected}
     except Exception as e:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
 
