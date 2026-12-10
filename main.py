@@ -594,6 +594,68 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
     }
 
 
+_cloud_usage_cache = {}
+_cloud_usage_lock = threading.Lock()
+CLOUD_USAGE_CACHE_TTL = 300  # 5 minutes
+
+
+@app.get("/api/studio/cloudinary-usage")
+def get_cloudinary_usage(auth: dict = Depends(require_studio)):
+    studio_id = auth["sub"]
+    now = time.monotonic()
+    with _cloud_usage_lock:
+        cached = _cloud_usage_cache.get(studio_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT cloud_name, api_key, api_secret FROM studios WHERE id = %s",
+            (studio_id,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Studio not found")
+        c_name, a_key, a_secret = row
+        a_secret = decrypt_api_secret(a_secret)
+    finally:
+        conn.close()
+
+    try:
+        usage = cloudinary.api.usage(
+            cloud_name=c_name, api_key=a_key, api_secret=a_secret
+        )
+        storage_bytes = float((usage.get("storage") or {}).get("usage") or 0)
+        storage_used_gb = round(storage_bytes / (1024 ** 3), 2)
+
+        credits_obj = usage.get("credits") or {}
+        credits_used = round(float(credits_obj.get("usage") or 0), 2)
+        credits_limit = round(float(credits_obj.get("limit") or 25), 2)
+        credits_free = round(max(credits_limit - credits_used, 0), 2)
+        used_percent = credits_obj.get("used_percent")
+        if used_percent is None:
+            used_percent = (credits_used / credits_limit * 100) if credits_limit > 0 else 0
+        used_percent = round(min(100.0, max(0.0, float(used_percent))), 1)
+
+        payload = {
+            "status": "success",
+            "plan": usage.get("plan") or "Free",
+            "storage_used_gb": storage_used_gb,
+            "credits_used": credits_used,
+            "credits_limit": credits_limit,
+            "credits_free": credits_free,
+            "used_percent": used_percent,
+        }
+        with _cloud_usage_lock:
+            _cloud_usage_cache[studio_id] = (now + CLOUD_USAGE_CACHE_TTL, payload)
+        return payload
+    except Exception as e:
+        logger.warning(f"Cloudinary usage fetch failed for {studio_id}: {e}")
+        return {"status": "unavailable"}
+
+
 @app.get("/api/studio/me")
 def get_studio_me(auth: dict = Depends(require_studio)):
     studio_id = auth["sub"]
