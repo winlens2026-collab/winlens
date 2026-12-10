@@ -9,3 +9,4 @@ razorpay
 boto3
 bcrypt
 PyJWT
+cryptography
