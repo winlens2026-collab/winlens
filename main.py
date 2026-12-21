@@ -57,6 +57,7 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_DAYS = 7
 DEVELOPER_CODE = os.environ.get("DEVELOPER_CODE", "")
 ADMIN_SECRET_KEY = os.environ.get("ADMIN_KEY", "")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("winlens")
@@ -465,7 +466,7 @@ def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list
             Image={"Bytes": img_data},
             ExternalImageId=str(uuid.uuid4())[:64],
             DetectionAttributes=[],
-            MaxFaces=250,
+            MaxFaces=1000,
             QualityFilter="AUTO",
         )
         face_records = response.get("FaceRecords", [])
@@ -510,9 +511,9 @@ def register_studio(
     name: str = Form(...),
     email: str = Form(...),
     password: str = Form(...),
-    cloud_name: str = Form(...),
-    api_key: str = Form(...),
-    api_secret: str = Form(...),
+    cloud_name: str = Form(default=""),
+    api_key: str = Form(default=""),
+    api_secret: str = Form(default=""),
     developer_code: str = Form(default="")
 ):
     rate_limiter.check("register", get_client_ip(request), limit=5, window_seconds=300)
@@ -526,26 +527,45 @@ def register_studio(
     api_secret = api_secret.strip()
     email = email.strip().lower()
 
-    try:
-        cloudinary.api.ping(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
-        )
+    has_cloudinary = bool(cloud_name and api_key and api_secret)
+    if cloud_name or api_key or api_secret:
+        if not has_cloudinary:
+            raise HTTPException(
+                status_code=400,
+                detail="Please fill all 3 Cloudinary fields or leave them blank to connect later."
+            )
+        try:
+            cloudinary.api.ping(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
+        except Exception:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
+            )
 
     plan = "pro" if (DEVELOPER_CODE and developer_code == DEVELOPER_CODE) else "free"
     hashed_pw = hash_password(password)
+    encrypted_secret = encrypt_api_secret(api_secret) if has_cloudinary else ""
     conn = get_db_connection()
     cursor = conn.cursor()
     studio_id = f"studio_{uuid.uuid4().hex[:8]}"
     try:
         cursor.execute(
             "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0)",
-            (studio_id, clean_name, email, hashed_pw, cloud_name, api_key, encrypt_api_secret(api_secret), plan)
+            (studio_id, clean_name, email, hashed_pw, cloud_name, api_key, encrypted_secret, plan)
         )
         conn.commit()
-        return {"status": "success", "studio_id": studio_id}
+        token = create_access_token(studio_id, "studio", {"name": clean_name})
+        return {
+            "status": "success",
+            "access_token": token,
+            "studio_id": studio_id,
+            "studio_name": clean_name,
+            "plan_type": plan,
+            "photos_uploaded": 0,
+            "free_limit": FREE_PHOTO_LIMIT,
+            "plan_expiry": None,
+            "cloudinary_connected": has_cloudinary,
+        }
     except IntegrityError:
         conn.rollback()
         raise HTTPException(status_code=400, detail="Email already exists")
@@ -560,7 +580,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') FROM studios WHERE LOWER(email)=%s",
+        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE LOWER(email)=%s",
         (email,)
     )
     studio = cursor.fetchone()
@@ -568,7 +588,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str = studio
+    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret = studio
     is_valid, needs_rehash = verify_password(password, stored_pw)
     if not is_valid:
         conn.close()
@@ -591,7 +611,122 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "photos_uploaded": photos_uploaded or 0,
         "free_limit": FREE_PHOTO_LIMIT,
         "plan_expiry": expiry_str if active_plan == "pro" else None,
+        "cloudinary_connected": bool(c_name and a_key and a_secret),
     }
+
+
+@app.post("/api/studio/google-auth")
+def studio_google_auth(request: Request, credential: str = Form(...)):
+    rate_limiter.check("google_auth", get_client_ip(request), limit=15, window_seconds=60)
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(
+            status_code=503,
+            detail="Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID in backend environment."
+        )
+    try:
+        resp = http_requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": credential},
+            timeout=10,
+        )
+    except Exception:
+        raise HTTPException(status_code=502, detail="Could not reach Google to verify login.")
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Invalid Google token.")
+
+    info = resp.json()
+    if info.get("aud") != GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=401, detail="Google token audience mismatch.")
+    if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise HTTPException(status_code=401, detail="Invalid Google token issuer.")
+    if str(info.get("email_verified")).lower() != "true":
+        raise HTTPException(status_code=401, detail="Google email is not verified.")
+
+    email = (info.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="Google account email missing.")
+
+    google_name = (info.get("name") or email.split("@")[0]).strip()[:100]
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE LOWER(email)=%s",
+            (email,)
+        )
+        studio = cursor.fetchone()
+        is_new = False
+        if studio:
+            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret = studio
+            active_plan = check_and_sync_plan(cursor, conn, studio_id)
+            cloudinary_connected = bool(c_name and a_key and a_secret)
+        else:
+            is_new = True
+            studio_id = f"studio_{uuid.uuid4().hex[:8]}"
+            studio_name = google_name
+            random_pw = hash_password(uuid.uuid4().hex + uuid.uuid4().hex)
+            cursor.execute(
+                "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, '', '', '', 'free', 0)",
+                (studio_id, studio_name, email, random_pw)
+            )
+            conn.commit()
+            active_plan = "free"
+            photos_uploaded = 0
+            expiry_str = None
+            cloudinary_connected = False
+
+        token = create_access_token(studio_id, "studio", {"name": studio_name})
+        return {
+            "status": "success",
+            "is_new": is_new,
+            "access_token": token,
+            "studio_id": studio_id,
+            "studio_name": studio_name,
+            "plan_type": active_plan,
+            "photos_uploaded": photos_uploaded or 0,
+            "free_limit": FREE_PHOTO_LIMIT,
+            "plan_expiry": expiry_str if active_plan == "pro" else None,
+            "cloudinary_connected": cloudinary_connected,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/studio/connect-cloudinary")
+def connect_studio_cloudinary(
+    cloud_name: str = Form(...),
+    api_key: str = Form(...),
+    api_secret: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    studio_id = auth["sub"]
+    cloud_name = cloud_name.strip()
+    api_key = api_key.strip()
+    api_secret = api_secret.strip()
+    if not (cloud_name and api_key and api_secret):
+        raise HTTPException(status_code=400, detail="Please enter Cloud Name, API Key and API Secret.")
+    try:
+        cloudinary.api.ping(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
+        )
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE studios SET cloud_name = %s, api_key = %s, api_secret = %s WHERE id = %s",
+            (cloud_name, api_key, encrypt_api_secret(api_secret), studio_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with _cloud_usage_lock:
+        _cloud_usage_cache.pop(studio_id, None)
+    return {"status": "success", "cloudinary_connected": True, "cloud_name": cloud_name}
 
 
 _cloud_usage_cache = {}
@@ -619,6 +754,8 @@ def get_cloudinary_usage(auth: dict = Depends(require_studio)):
         if not row:
             raise HTTPException(status_code=404, detail="Studio not found")
         c_name, a_key, a_secret = row
+        if not (c_name and a_key and a_secret):
+            return {"status": "not_connected"}
         a_secret = decrypt_api_secret(a_secret)
     finally:
         conn.close()
@@ -663,7 +800,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
-        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') FROM studios WHERE id = %s",
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE id = %s",
         (studio_id,)
     )
     row = cursor.fetchone()
@@ -678,6 +815,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "photos_uploaded": row[1] or 0,
         "free_limit": FREE_PHOTO_LIMIT,
         "plan_expiry": row[2] if active_plan == "pro" else None,
+        "cloudinary_connected": bool(row[3] and row[4] and row[5]),
     }
 
 
@@ -837,9 +975,11 @@ def get_upload_signature(
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
         prefix, c_name, a_key, a_secret, studio_id, photos_uploaded = row
-        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
+        if not (c_name and a_key and a_secret):
+            raise HTTPException(status_code=400, detail="CLOUDINARY_NOT_CONNECTED")
+        a_secret = decrypt_api_secret(a_secret)
 
         # Duplicate check before uploading to Cloudinary
         cursor.execute(
