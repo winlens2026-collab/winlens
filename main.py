@@ -956,23 +956,40 @@ def rename_event(
 @app.post("/api/studio/reset-client-password")
 def reset_client_password(
     event_id: str = Form(...),
-    new_password: str = Form(...),
+    new_password: str = Form(default=""),
     auth: dict = Depends(require_studio)
 ):
+    import secrets, string
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT studio_id FROM events WHERE id = %s", (event_id,))
-    row = cursor.fetchone()
-    if not row:
+    try:
+        cursor.execute("SELECT studio_id, name, client_email FROM events WHERE id = %s", (event_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        studio_id, event_name, client_email = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
+        clean_new = (new_password or "").strip()
+        if not clean_new:
+            alphabet = string.ascii_letters + string.digits
+            clean_new = "WL-" + "".join(secrets.choice(alphabet) for _ in range(6))
+        elif len(clean_new) < 4:
+            raise HTTPException(status_code=400, detail="Password must be at least 4 characters.")
+        cursor.execute(
+            "UPDATE events SET client_password = %s WHERE id = %s AND studio_id = %s",
+            (hash_password(clean_new), event_id, studio_id)
+        )
+        conn.commit()
+        return {
+            "status": "success",
+            "message": "Client password updated",
+            "event_name": event_name,
+            "client_email": client_email,
+            "new_password": clean_new,
+        }
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Event not found")
-    if row[0] != auth["sub"]:
-        conn.close()
-        raise HTTPException(status_code=403, detail="Unauthorized")
-    cursor.execute("UPDATE events SET client_password = %s WHERE id = %s", (hash_password(new_password), event_id))
-    conn.commit()
-    conn.close()
-    return {"status": "success", "message": "Client password updated"}
 
 
 # --- DIRECT BROWSER-TO-CLOUDINARY SIGNED UPLOAD ---
