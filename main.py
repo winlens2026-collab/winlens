@@ -819,6 +819,25 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     }
 
 
+@app.post("/api/studio/update-name")
+def update_studio_name(
+    name: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 100:
+        raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
+    studio_id = auth["sub"]
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE studios SET name = %s WHERE id = %s", (clean_name, studio_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success", "studio_name": clean_name}
+
+
 @app.post("/api/studio/change-password")
 def change_studio_password(
     current_password: str = Form(...),
