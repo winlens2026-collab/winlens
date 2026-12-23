@@ -873,7 +873,7 @@ def rekognition_search_faces_by_image(collection_id: str, selfie_bytes: bytes) -
         response = rekognition_client.search_faces_by_image(
             CollectionId=collection_id,
             Image={"Bytes": selfie_bytes},
-            FaceMatchThreshold=80,
+            FaceMatchThreshold=85,
             MaxFaces=250,
         )
         matches = response.get("FaceMatches", [])
