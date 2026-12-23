@@ -2685,7 +2685,7 @@ def admin_get_live_payments(force: int = 0):
             """
             SELECT
                 p.order_id,
-                COALESCE(s.studio_name, 'Studio'),
+                COALESCE(s.name, 'Studio'),
                 COALESCE(p.plan_duration, 'monthly'),
                 COALESCE(p.amount, 0),
                 COALESCE(p.status, 'created'),
