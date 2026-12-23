@@ -833,8 +833,18 @@ def rekognition_create_collection(event_id: str) -> str:
 
 
 def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list:
+    img_data = None
     try:
-        img_data = http_requests.get(image_url, timeout=15, allow_redirects=False).content
+        # Fetch lightweight 1600px JPEG for AWS Rekognition (original full-res stays untouched in Cloudinary/DB)
+        if "res.cloudinary.com/" in image_url and "/upload/" in image_url:
+            ai_url = image_url.replace("/upload/", "/upload/w_1600,q_85,f_jpg/", 1)
+            r_ai = http_requests.get(ai_url, timeout=15, allow_redirects=False)
+            if r_ai.status_code == 200 and r_ai.content:
+                img_data = r_ai.content
+        if img_data is None:
+            r_orig = http_requests.get(image_url, timeout=15, allow_redirects=False)
+            r_orig.raise_for_status()
+            img_data = r_orig.content
         img_data = compress_image(img_data)
     except Exception as e:
         print(f"Image download failed: {e}")
