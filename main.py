@@ -2744,6 +2744,48 @@ def admin_get_live_payments(force: int = 0):
     return payload
 
 
+
+class DeletePaymentOrderPayload(BaseModel):
+    order_id: str
+
+
+@app.post("/api/admin/payments-live/delete", dependencies=[Depends(verify_admin_key)])
+def admin_delete_payment_order(payload: DeletePaymentOrderPayload):
+    oid = (payload.order_id or "").strip()
+    if not oid.startswith("order_"):
+        raise HTTPException(status_code=400, detail="Invalid order_id")
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT status FROM payment_orders WHERE order_id = %s", (oid,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if (row[0] or "").lower() == "paid":
+            raise HTTPException(status_code=400, detail="Cannot delete a paid order")
+        cur.execute("DELETE FROM payment_orders WHERE order_id = %s AND COALESCE(status, 'created') != 'paid'", (oid,))
+        conn.commit()
+        _LIVE_PAYMENTS_CACHE["ts"] = 0.0
+        _LIVE_PAYMENTS_CACHE["data"] = None
+        return {"status": "deleted", "order_id": oid}
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        record_error(exc=e, layer="SQL", severity="warning", endpoint="/api/admin/payments-live/delete", method="POST")
+        raise HTTPException(status_code=500, detail="Could not delete order")
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 @app.post("/api/admin/error-logs/resolve", dependencies=[Depends(verify_admin_key)])
 def admin_resolve_error_log(payload: ErrorResolvePayload):
     with _error_mem_lock:
