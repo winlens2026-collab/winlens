@@ -2574,6 +2574,176 @@ def admin_get_error_logs():
     }
 
 
+
+
+_LIVE_PAYMENTS_CACHE = {"ts": 0.0, "data": None}
+_LIVE_PAYMENTS_TTL = 60  # seconds — prevents Razorpay rate-limit spam on auto-poll
+
+
+def _fetch_razorpay_order_live(order_row: dict) -> dict:
+    """Enrich a payment_orders row with live Razorpay payment status, method & failure reason."""
+    oid = order_row["order_id"]
+    db_status = (order_row["db_status"] or "created").lower()
+    method_label = "Checkout"
+    live_status = "pending"
+    reason = ""
+    note = "Checkout opened · Not attempted yet"
+    payment_id = order_row["payment_id"] or ""
+
+    if db_status == "paid":
+        live_status = "success"
+        note = "Captured · Payment received"
+
+    if not (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET):
+        return {
+            **order_row,
+            "live_status": live_status,
+            "method": method_label,
+            "reason": "",
+            "note": note if db_status == "paid" else "Razorpay keys not configured on server",
+            "payment_id": payment_id,
+        }
+
+    try:
+        resp = razorpay_client.order.payments(oid)
+        items = resp.get("items", []) if isinstance(resp, dict) else []
+        if items:
+            # Prefer captured/authorized over failed, otherwise inspect most recent attempt
+            items_sorted = sorted(items, key=lambda x: x.get("created_at", 0), reverse=True)
+            captured = next((x for x in items_sorted if x.get("status") == "captured"), None)
+            refunded = next((x for x in items_sorted if x.get("status") == "refunded"), None)
+            authorized = next((x for x in items_sorted if x.get("status") == "authorized"), None)
+            chosen = captured or refunded or authorized or items_sorted[0]
+
+            rz_status = (chosen.get("status") or "").lower()
+            raw_method = (chosen.get("method") or "").strip().lower()
+            method_map = {
+                "upi": "UPI",
+                "card": "Card",
+                "netbanking": "NetBanking",
+                "wallet": "Wallet",
+                "emi": "EMI",
+                "paylater": "PayLater",
+            }
+            method_label = method_map.get(raw_method, raw_method.upper() if raw_method else "Checkout")
+            payment_id = chosen.get("id") or payment_id
+
+            if rz_status == "captured" or db_status == "paid":
+                live_status = "success"
+                note = "Captured · Payment received"
+                reason = ""
+            elif rz_status == "refunded":
+                live_status = "refunded"
+                note = "Payment refunded"
+                reason = ""
+            elif rz_status == "authorized":
+                live_status = "pending"
+                note = "Authorized · Awaiting capture"
+                reason = ""
+            elif rz_status == "failed":
+                live_status = "failed"
+                err_desc = sanitize_text(chosen.get("error_description") or "", 140)
+                err_rsn = sanitize_text(chosen.get("error_reason") or "", 80).replace("_", " ").strip()
+                err_code = sanitize_text(chosen.get("error_code") or "", 60)
+                reason = err_desc or (err_rsn.capitalize() if err_rsn else err_code or "Payment failed")
+                note = f"Reason: {reason}"
+            else:
+                live_status = "pending"
+                note = "Checkout opened · Awaiting payment"
+    except Exception as e:
+        note = note if db_status == "paid" else "Could not fetch live Razorpay status"
+        print(f"Razorpay live check failed for {oid}: {e}")
+
+    return {
+        "order_id": oid,
+        "payment_id": payment_id,
+        "studio_name": order_row["studio_name"],
+        "plan_duration": order_row["plan_duration"],
+        "amount_inr": order_row["amount_inr"],
+        "live_status": live_status,
+        "method": method_label,
+        "reason": reason,
+        "note": note,
+        "created_at": order_row["created_at"],
+    }
+
+
+@app.get("/api/admin/payments-live", dependencies=[Depends(verify_admin_key)])
+def admin_get_live_payments(force: int = 0):
+    now_ts = time.time()
+    if not force and _LIVE_PAYMENTS_CACHE["data"] and (now_ts - _LIVE_PAYMENTS_CACHE["ts"]) < _LIVE_PAYMENTS_TTL:
+        cached_resp = dict(_LIVE_PAYMENTS_CACHE["data"])
+        cached_resp["cached"] = True
+        return cached_resp
+
+    rows = []
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT
+                p.order_id,
+                COALESCE(s.studio_name, 'Studio'),
+                COALESCE(p.plan_duration, 'monthly'),
+                COALESCE(p.amount, 0),
+                COALESCE(p.status, 'created'),
+                COALESCE(p.payment_id, ''),
+                TO_CHAR(p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM')
+            FROM payment_orders p
+            LEFT JOIN studios s ON s.id = p.studio_id
+            ORDER BY p.created_at DESC
+            LIMIT 40
+            """
+        )
+        for r in cur.fetchall():
+            rows.append({
+                "order_id": r[0],
+                "studio_name": r[1],
+                "plan_duration": r[2],
+                "amount_inr": int((r[3] or 0) / 100),
+                "db_status": r[4],
+                "payment_id": r[5],
+                "created_at": r[6] or "",
+            })
+    except Exception as e:
+        record_error(exc=e, layer="SQL", severity="warning", endpoint="/api/admin/payments-live", method="GET")
+        raise HTTPException(status_code=500, detail="Could not load payment orders")
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    from concurrent.futures import ThreadPoolExecutor
+    payments = []
+    if rows:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            payments = list(pool.map(_fetch_razorpay_order_live, rows))
+
+    summary = {
+        "total": len(payments),
+        "success": sum(1 for p in payments if p["live_status"] == "success"),
+        "failed": sum(1 for p in payments if p["live_status"] == "failed"),
+        "pending": sum(1 for p in payments if p["live_status"] == "pending"),
+        "refunded": sum(1 for p in payments if p["live_status"] == "refunded"),
+    }
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    payload = {
+        "status": "success",
+        "razorpay_configured": bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET),
+        "cached": False,
+        "checked_at_ist": datetime.datetime.now(ist_tz).strftime("%I:%M:%S %p"),
+        "summary": summary,
+        "payments": payments,
+    }
+    _LIVE_PAYMENTS_CACHE["ts"] = now_ts
+    _LIVE_PAYMENTS_CACHE["data"] = payload
+    return payload
+
+
 @app.post("/api/admin/error-logs/resolve", dependencies=[Depends(verify_admin_key)])
 def admin_resolve_error_log(payload: ErrorResolvePayload):
     with _error_mem_lock:
