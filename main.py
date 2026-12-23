@@ -833,8 +833,18 @@ def rekognition_create_collection(event_id: str) -> str:
 
 
 def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list:
+    img_data = None
     try:
-        img_data = http_requests.get(image_url, timeout=15, allow_redirects=False).content
+        # Fetch lightweight 1600px JPEG for AWS Rekognition (original full-res stays untouched in Cloudinary/DB)
+        if "res.cloudinary.com/" in image_url and "/upload/" in image_url:
+            ai_url = image_url.replace("/upload/", "/upload/w_1600,q_85,f_jpg/", 1)
+            r_ai = http_requests.get(ai_url, timeout=15, allow_redirects=False)
+            if r_ai.status_code == 200 and r_ai.content:
+                img_data = r_ai.content
+        if img_data is None:
+            r_orig = http_requests.get(image_url, timeout=15, allow_redirects=False)
+            r_orig.raise_for_status()
+            img_data = r_orig.content
         img_data = compress_image(img_data)
     except Exception as e:
         print(f"Image download failed: {e}")
@@ -863,7 +873,7 @@ def rekognition_search_faces_by_image(collection_id: str, selfie_bytes: bytes) -
         response = rekognition_client.search_faces_by_image(
             CollectionId=collection_id,
             Image={"Bytes": selfie_bytes},
-            FaceMatchThreshold=80,
+            FaceMatchThreshold=85,
             MaxFaces=250,
         )
         matches = response.get("FaceMatches", [])
@@ -2357,7 +2367,7 @@ class ErrorClearPayload(BaseModel):
     only_resolved: bool = False
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     """Lightweight ping endpoint for Admin Console & external UptimeRobot monitoring."""
     db_status = "down"
