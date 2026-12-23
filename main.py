@@ -2357,7 +2357,7 @@ class ErrorClearPayload(BaseModel):
     only_resolved: bool = False
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     """Lightweight ping endpoint for Admin Console & external UptimeRobot monitoring."""
     db_status = "down"
