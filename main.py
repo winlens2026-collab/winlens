@@ -9,6 +9,8 @@ import hashlib
 import logging
 import datetime
 import threading
+import traceback
+import linecache
 from collections import defaultdict
 from typing import Optional
 from urllib.parse import urlparse
@@ -20,6 +22,8 @@ from cryptography.fernet import Fernet
 from PIL import Image
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 import cloudinary
 import cloudinary.api
 import cloudinary.uploader
@@ -45,6 +49,47 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def monitor_slow_requests(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    path = request.url.path
+    if elapsed_ms >= SLOW_REQUEST_THRESHOLD_MS and path not in ("/health", "/api/client-error"):
+        record_error(
+            layer="SLOW",
+            severity="warning",
+            endpoint=path,
+            method=request.method,
+            error_type="SlowRequest",
+            message=f"Endpoint took {int(elapsed_ms)}ms (threshold: {SLOW_REQUEST_THRESHOLD_MS}ms)",
+            file_name="main.py",
+            line_no=0,
+            fix_hint="Check Neon DB cold start, Cloudinary API speed, AWS Rekognition latency, or Render free-tier wake-up.",
+        )
+    return response
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled exception")
+    err_id = record_error(
+        exc=exc,
+        layer="BACKEND",
+        severity="critical",
+        endpoint=request.url.path,
+        method=request.method,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "status": "error",
+            "detail": "Internal server error. Please try again.",
+            "error_id": err_id,
+        },
+    )
+
+
 # ==========================================
 # WINLENS BUSINESS LOGIC & SECURITY CONFIG
 # ==========================================
@@ -61,6 +106,320 @@ GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("winlens")
+
+# ==========================================
+# ERROR MONITOR ENGINE (FULL-STACK TELEMETRY)
+# ==========================================
+SERVER_STARTED_AT = time.time()
+IST_TZ = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+SERVER_STARTED_IST = datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d %I:%M:%S %p IST")
+SLOW_REQUEST_THRESHOLD_MS = 5000
+ERROR_LOG_MAX_ROWS = 100
+ERROR_LOG_RETENTION_DAYS = 14
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+_error_mem_lock = threading.Lock()
+_error_mem_logs = {}  # fingerprint -> dict (fallback when DB is unreachable)
+_telegram_last_sent = {}  # fingerprint -> unix timestamp
+
+_SECRET_PATTERNS = [
+    (re.compile(r"postgres(?:ql)?://[^\s'\"]+", re.I), "postgresql://[REDACTED]"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"), "[JWT_REDACTED]"),
+    (re.compile(r"(api[_-]?secret|password|passwd|secret[_-]?key|x-admin-key|admin[_-]?key|access[_-]?token|authorization)\s*[:=]\s*['\"]?[^\s'\",;}]+", re.I), r"\1=[REDACTED]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[AWS_KEY_REDACTED]"),
+    (re.compile(r"rzp_(?:live|test)_[A-Za-z0-9]+"), "[RZP_KEY_REDACTED]"),
+]
+
+
+def sanitize_text(val: str, max_len: int = 500) -> str:
+    if val is None:
+        return ""
+    s = str(val)
+    for pat, repl in _SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    if len(s) > max_len:
+        s = s[:max_len] + "..."
+    return s
+
+
+def _send_telegram_alert(entry: dict):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    if entry.get("severity") != "critical":
+        return
+    fp = entry.get("fingerprint", "")
+    now = time.time()
+    if now - _telegram_last_sent.get(fp, 0) < 300:
+        return
+    _telegram_last_sent[fp] = now
+
+    def _worker():
+        try:
+            text = (
+                f"🚨 WinLens Critical Error\n"
+                f"Layer: {entry.get('layer')} | {entry.get('endpoint')}\n"
+                f"Where: {entry.get('file_name')} · Line {entry.get('line_no')}\n"
+                f"Error: {entry.get('error_type')}: {entry.get('message')}\n"
+                f"Fix: {entry.get('fix_hint')}"
+            )
+            http_requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def extract_frame_info(exc: Exception = None, fallback_file: str = "main.py"):
+    """Returns (file_name, line_no, func_name, code_line) pointing to the innermost app frame."""
+    try:
+        if exc is not None and exc.__traceback__ is not None:
+            frames = traceback.extract_tb(exc.__traceback__)
+        else:
+            frames = traceback.extract_stack()[:-2]
+        app_frames = [fr for fr in frames if os.path.basename(fr.filename) == "main.py"]
+        chosen = app_frames[-1] if app_frames else (frames[-1] if frames else None)
+        if chosen:
+            code_line = (chosen.line or linecache.getline(chosen.filename, chosen.lineno) or "").strip()
+            return (
+                os.path.basename(chosen.filename),
+                int(chosen.lineno or 0),
+                chosen.name or "",
+                sanitize_text(code_line, 240),
+            )
+    except Exception:
+        pass
+    return (fallback_file, 0, "", "")
+
+
+def classify_and_suggest_fix(layer: str, error_type: str, message: str, endpoint: str = ""):
+    et = (error_type or "").lower()
+    msg = (message or "").lower()
+    ep = (endpoint or "").lower()
+
+    if layer == "FRONTEND":
+        if "failed to fetch" in msg or "networkerror" in msg or "load failed" in msg:
+            return "FRONTEND", "Browser could not reach backend API. Check Render backend status, internet connection, or ALLOWED_ORIGINS CORS config."
+        if "cannot read propert" in msg or "null" in msg or "undefined" in msg:
+            return "FRONTEND", "JavaScript accessed a missing DOM element or null value. Add a null check (`el?.textContent`) at the reported line."
+        if "cors" in msg:
+            return "FRONTEND", "CORS blocked the request. Verify the origin domain is listed in ALLOWED_ORIGINS env var on Render."
+        if "syntaxerror" in et or "unexpected token" in msg:
+            return "FRONTEND", "JavaScript syntax error on frontend page. Inspect the exact file and line in Browser DevTools."
+        return "FRONTEND", "Check the reported browser file and line number in DevTools Console for the exact variable/event causing the error."
+
+    if layer == "SECURITY":
+        return "SECURITY", "Someone sent an invalid X-Admin-Key to an admin route. Verify you are using the latest ADMIN_KEY; if repeated, rotate ADMIN_KEY in Render."
+
+    if layer == "SLOW":
+        return "SLOW", "Endpoint exceeded 5s. Check Neon DB cold start, heavy Cloudinary sync, AWS Rekognition latency, or Render free-tier wake-up."
+
+    # Auto-detect SQL
+    if layer == "SQL" or any(k in et for k in ("operationalerror", "programmingerror", "integrityerror", "databaseerror", "interfaceerror")) or "ssl connection" in msg or "psycopg2" in et:
+        if "ssl connection" in msg or "connection closed" in msg or "could not connect" in msg or "timeout" in msg:
+            return "SQL", "PostgreSQL/Neon idle connection dropped or DB was sleeping. Ensure DB pool reconnects cleanly and verify DATABASE_URL in Render."
+        if "does not exist" in msg or "undefinedcolumn" in et or "syntax error" in msg:
+            return "SQL", "SQL query referenced a missing table/column or invalid syntax. Check the exact line's SQL statement and run schema migration."
+        if "duplicate key" in msg or "unique constraint" in msg or "integrityerror" in et:
+            return "SQL", "Duplicate value violated a UNIQUE constraint (e.g., email or photo hash already exists). Handle gracefully with ON CONFLICT or check before insert."
+        return "SQL", "Check DATABASE_URL, Neon dashboard health, and the exact SQL query at the reported line."
+
+    # Auto-detect External APIs
+    if layer == "API" or any(k in msg for k in ("cloudinary", "rekognition", "razorpay", "google", "invalidaccesskeyid", "throttling", "signature")) or "clienterror" in et or "botocore" in et or "/connect-cloudinary" in ep or "/create-order" in ep or "/verify-payment" in ep or "/google-auth" in ep:
+        if "invalidaccesskeyid" in msg or "signaturedoesnotmatch" in msg or "unrecognizedclient" in msg:
+            return "API", "AWS Rekognition credentials are invalid. Verify AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION in Render."
+        if "throttling" in msg or "provisionedthroughput" in msg:
+            return "API", "AWS Rekognition rate limit hit. Retry with exponential backoff or check AWS quota limits."
+        if "resourcenotfound" in msg and "collection" in msg:
+            return "API", "AWS Rekognition face collection is missing. Ensure ensure_collection() ran before indexing/searching."
+        if "invalidimage" in msg or "image" in msg and "format" in msg:
+            return "API", "Corrupt or unsupported image sent to AWS Rekognition. Validate JPEG/PNG bytes and size before calling Rekognition."
+        if "cloudinary" in msg or "cloud_name" in msg or "/connect-cloudinary" in ep:
+            return "API", "Cloudinary rejected the request. Check the studio's Cloud Name, API Key, API Secret, and Cloudinary storage quota."
+        if "razorpay" in msg or "payment" in msg or "/create-order" in ep or "/verify-payment" in ep:
+            return "API", "Razorpay error. Verify RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, payment signature order_id|payment_id, and live/test mode match."
+        if "google" in msg or "audience" in msg or "/google-auth" in ep:
+            return "API", "Google OAuth token verification failed. Check GOOGLE_CLIENT_ID on Render matches the frontend OAuth client ID."
+        return "API", "External API call failed. Check network connectivity, API keys, and rate limits for this service in Render."
+
+    # Generic Python Backend hints
+    if "keyerror" in et:
+        return "BACKEND", "Dictionary/JSON key was missing at this line. Use `.get('key')` with a safe default or validate input payload first."
+    if "attributeerror" in et:
+        return "BACKEND", "Tried to access an attribute on None or wrong type. Add an `if obj is not None:` guard before this line."
+    if "typeerror" in et:
+        return "BACKEND", "Wrong data type or missing argument at this line. Check function parameters and convert types safely."
+    if "valueerror" in et:
+        return "BACKEND", "Invalid value passed (e.g., bad int/JSON parse). Validate and handle user input before processing."
+    if "indexerror" in et:
+        return "BACKEND", "List/tuple index out of range. Check `len(...)` before indexing at this line."
+    if "zerodivisionerror" in et:
+        return "BACKEND", "Division by zero detected. Guard the denominator with `if denom:` before dividing."
+    if "jwt" in msg or "token" in msg:
+        return "BACKEND", "JWT token error. Ensure JWT_SECRET is consistent (32+ chars) and handle expired tokens cleanly."
+    return "BACKEND", "Inspect the exact file, line number, and code snippet above; add validation or exception handling for this edge case."
+
+
+def _prune_error_logs_db(cursor):
+    cursor.execute(
+        f"DELETE FROM error_logs WHERE last_seen < NOW() - INTERVAL '{ERROR_LOG_RETENTION_DAYS} days'"
+    )
+    cursor.execute(
+        """
+        DELETE FROM error_logs
+        WHERE id NOT IN (
+            SELECT id FROM error_logs ORDER BY last_seen DESC LIMIT %s
+        )
+        """,
+        (ERROR_LOG_MAX_ROWS,),
+    )
+
+
+def record_error(
+    exc: Exception = None,
+    layer: str = "BACKEND",
+    severity: str = "critical",
+    endpoint: str = "",
+    method: str = "",
+    error_type: str = "",
+    message: str = "",
+    file_name: str = "",
+    line_no: int = 0,
+    func_name: str = "",
+    code_line: str = "",
+    fix_hint: str = "",
+    persist_db: bool = True,
+) -> str:
+    """Thread-safe, sanitized, deduplicated error logger (DB + in-memory fallback)."""
+    try:
+        if exc is not None:
+            if not error_type:
+                error_type = type(exc).__name__
+            if not message:
+                message = str(exc) or type(exc).__name__
+            if not file_name or not line_no:
+                f_name, l_no, fn_name, c_line = extract_frame_info(exc)
+                file_name = file_name or f_name
+                line_no = line_no or l_no
+                func_name = func_name or fn_name
+                code_line = code_line or c_line
+
+        message = sanitize_text(message, 480)
+        code_line = sanitize_text(code_line, 240)
+        endpoint = sanitize_text(endpoint, 180)
+        method = sanitize_text(method, 16).upper()
+        error_type = sanitize_text(error_type or "Error", 80)
+        file_name = sanitize_text(file_name or "main.py", 120)
+        func_name = sanitize_text(func_name, 80)
+
+        auto_layer, auto_fix = classify_and_suggest_fix(layer, error_type, message, endpoint)
+        final_layer = auto_layer
+        final_fix = sanitize_text(fix_hint or auto_fix, 360)
+        sev = "warning" if severity not in ("critical", "warning") and final_layer in ("SLOW", "SECURITY") else (severity if severity in ("critical", "warning") else "critical")
+
+        fp_raw = f"{final_layer}|{error_type}|{file_name}|{line_no}|{endpoint}"
+        fingerprint = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:32]
+        err_id = str(uuid.uuid4())[:12]
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        now_ist = datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d %I:%M:%S %p IST")
+
+        entry = {
+            "id": err_id,
+            "fingerprint": fingerprint,
+            "layer": final_layer,
+            "severity": sev,
+            "endpoint": endpoint,
+            "method": method,
+            "file_name": file_name,
+            "line_no": int(line_no or 0),
+            "func_name": func_name,
+            "code_line": code_line,
+            "error_type": error_type,
+            "message": message,
+            "fix_hint": final_fix,
+            "count": 1,
+            "resolved": False,
+            "first_seen": now_ist,
+            "last_seen": now_ist,
+            "last_seen_ts": now_utc.isoformat(),
+        }
+
+        # Always keep in-memory copy updated
+        with _error_mem_lock:
+            existing = _error_mem_logs.get(fingerprint)
+            if existing:
+                existing["count"] = existing.get("count", 1) + 1
+                existing["last_seen"] = now_ist
+                existing["last_seen_ts"] = now_utc.isoformat()
+                existing["message"] = message
+                existing["code_line"] = code_line or existing.get("code_line", "")
+                existing["resolved"] = False
+                entry = existing.copy()
+            else:
+                if len(_error_mem_logs) >= ERROR_LOG_MAX_ROWS:
+                    oldest_fp = min(_error_mem_logs, key=lambda k: _error_mem_logs[k].get("last_seen_ts", ""))
+                    _error_mem_logs.pop(oldest_fp, None)
+                _error_mem_logs[fingerprint] = entry
+
+        # Persist to PostgreSQL error_logs (unless we're already inside a broken DB alert)
+        if persist_db and DATABASE_URL:
+            conn_err = None
+            try:
+                conn_err = get_db_connection()
+                cur_err = conn_err.cursor()
+                cur_err.execute(
+                    """
+                    INSERT INTO error_logs (
+                        id, fingerprint, layer, severity, endpoint, method,
+                        file_name, line_no, func_name, code_line, error_type,
+                        message, fix_hint, count, resolved, first_seen, last_seen
+                    )
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1,FALSE,NOW(),NOW())
+                    ON CONFLICT (fingerprint) DO UPDATE SET
+                        count = error_logs.count + 1,
+                        message = EXCLUDED.message,
+                        code_line = COALESCE(NULLIF(EXCLUDED.code_line, ''), error_logs.code_line),
+                        fix_hint = EXCLUDED.fix_hint,
+                        severity = EXCLUDED.severity,
+                        resolved = FALSE,
+                        last_seen = NOW()
+                    RETURNING id, count
+                    """,
+                    (
+                        err_id, fingerprint, final_layer, sev, endpoint, method,
+                        file_name, int(line_no or 0), func_name, code_line, error_type,
+                        message, final_fix,
+                    ),
+                )
+                row = cur_err.fetchone()
+                if row:
+                    entry["id"] = row[0]
+                    entry["count"] = row[1]
+                _prune_error_logs_db(cur_err)
+                conn_err.commit()
+            except Exception:
+                if conn_err:
+                    try:
+                        conn_err.rollback()
+                    except Exception:
+                        pass
+            finally:
+                if conn_err:
+                    try:
+                        conn_err.close()
+                    except Exception:
+                        pass
+
+        _send_telegram_alert(entry)
+        return entry["id"]
+    except Exception:
+        return ""
+
 
 
 # ==========================================
@@ -335,6 +694,27 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS error_logs (
+            id TEXT PRIMARY KEY,
+            fingerprint TEXT UNIQUE,
+            layer TEXT NOT NULL,
+            severity TEXT DEFAULT 'critical',
+            endpoint TEXT,
+            method TEXT,
+            file_name TEXT,
+            line_no INTEGER DEFAULT 0,
+            func_name TEXT,
+            code_line TEXT,
+            error_type TEXT,
+            message TEXT,
+            fix_hint TEXT,
+            count INTEGER DEFAULT 1,
+            resolved BOOLEAN DEFAULT FALSE,
+            first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     conn.commit()
 
     for stmt in [
@@ -472,6 +852,7 @@ def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list
         face_records = response.get("FaceRecords", [])
         return [r["Face"]["FaceId"] for r in face_records]
     except ClientError as e:
+        record_error(exc=e, layer="API", severity="warning", endpoint="rekognition.index_faces", method="INTERNAL")
         print(f"Index faces error: {e}")
         return []
 
@@ -629,7 +1010,8 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             params={"id_token": credential},
             timeout=10,
         )
-    except Exception:
+    except Exception as g_err:
+        record_error(exc=g_err, layer="API", severity="warning", endpoint="/api/studio/google-auth", method="POST")
         raise HTTPException(status_code=502, detail="Could not reach Google to verify login.")
 
     if resp.status_code != 200:
@@ -709,7 +1091,8 @@ def connect_studio_cloudinary(
         raise HTTPException(status_code=400, detail="Please enter Cloud Name, API Key and API Secret.")
     try:
         cloudinary.api.ping(cloud_name=cloud_name, api_key=api_key, api_secret=api_secret)
-    except Exception:
+    except Exception as c_err:
+        record_error(exc=c_err, layer="API", severity="warning", endpoint="/api/studio/connect-cloudinary", method="POST")
         raise HTTPException(
             status_code=400,
             detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
@@ -789,6 +1172,7 @@ def get_cloudinary_usage(auth: dict = Depends(require_studio)):
             _cloud_usage_cache[studio_id] = (now + CLOUD_USAGE_CACHE_TTL, payload)
         return payload
     except Exception as e:
+        record_error(exc=e, layer="API", severity="warning", endpoint="/api/studio/cloudinary-usage", method="GET")
         logger.warning(f"Cloudinary usage fetch failed for {studio_id}: {e}")
         return {"status": "unavailable"}
 
@@ -1139,6 +1523,7 @@ def register_uploaded_photo(
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="SQL", severity="critical", endpoint="database_operation", method="SQL")
         logger.exception("Database error")
         raise HTTPException(status_code=500, detail="Database error occurred. Please try again.")
     finally:
@@ -1238,6 +1623,7 @@ def upload_photo(
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="SQL", severity="critical", endpoint="database_operation", method="SQL")
         logger.exception("Database error")
         raise HTTPException(status_code=500, detail="Database error occurred. Please try again.")
     finally:
@@ -1347,6 +1733,7 @@ def delete_single_photo(
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="SQL", severity="critical", endpoint="/api/studio/delete-photo", method="POST")
         logger.exception("Delete failed")
         raise HTTPException(status_code=500, detail="Delete failed. Please try again.")
     finally:
@@ -1418,6 +1805,7 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
@@ -1454,6 +1842,7 @@ def create_payment_order(
         conn.close()
         return {"status": "success", "order_id": payment_order["id"], "amount": amount}
     except Exception as e:
+        record_error(exc=e, layer="API", severity="critical", endpoint="/api/studio/create-order", method="POST")
         logger.exception("Razorpay order creation failed")
         raise HTTPException(status_code=500, detail="Payment initialization failed. Please try again.")
 
@@ -1492,6 +1881,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="SQL", severity="critical", endpoint="/api/studio/verify-payment", method="POST")
         logger.exception("Order redemption failed")
         raise HTTPException(status_code=500, detail="Order redemption failed. Please contact support.")
     finally:
@@ -1515,7 +1905,8 @@ def verify_payment(
             'razorpay_payment_id': razorpay_payment_id,
             'razorpay_signature': razorpay_signature
         })
-    except Exception:
+    except Exception as rzp_err:
+        record_error(exc=rzp_err, layer="API", severity="critical", endpoint="/api/studio/verify-payment", method="POST")
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
     redeemed_plan = _redeem_paid_order(razorpay_order_id, studio_id, razorpay_payment_id)
@@ -1541,6 +1932,7 @@ def check_payment_status(
     except HTTPException:
         raise
     except Exception as e:
+        record_error(exc=e, layer="API", severity="warning", endpoint="/api/studio/check-payment-status", method="POST")
         logger.exception("Payment status check failed")
         raise HTTPException(status_code=500, detail="Payment status check failed. Please try again.")
 
@@ -1744,6 +2136,15 @@ def verify_admin_key(request: Request, x_admin_key: str = Header(default="")):
     if not ADMIN_SECRET_KEY or not hmac.compare_digest(
         x_admin_key.encode("utf-8"), ADMIN_SECRET_KEY.encode("utf-8")
     ):
+        record_error(
+            layer="SECURITY",
+            severity="warning",
+            endpoint=request.url.path,
+            method=request.method,
+            error_type="InvalidAdminKey",
+            message="Failed admin login attempt with invalid X-Admin-Key",
+            file_name="main.py",
+        )
         raise HTTPException(status_code=401, detail="Invalid Admin Key")
 
 
@@ -1793,6 +2194,7 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
         return {"status": "success"}
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
@@ -1828,6 +2230,7 @@ def admin_delete_studio(email: str = Form(...)):
         return {"status": "success", "message": "Studio and all related data deleted"}
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
@@ -1864,6 +2267,7 @@ def admin_sync_photo_count(email: str = Form(...)):
         raise
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
@@ -1892,6 +2296,7 @@ def admin_sync_all_photo_counts():
         return {"status": "success", "studios_updated": affected}
     except Exception as e:
         conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
@@ -1928,4 +2333,271 @@ def admin_get_studio_photos(studio_id: str):
             "photos": all_photos
         }
     finally:
+        conn.close()
+
+
+# ==========================================
+# HEALTH, FRONTEND ERRORS & ADMIN ERROR MONITOR
+# ==========================================
+class ClientErrorPayload(BaseModel):
+    message: str = ""
+    source: str = ""
+    line: int = 0
+    column: int = 0
+    page: str = ""
+    kind: str = "js_error"
+
+
+class ErrorResolvePayload(BaseModel):
+    id: str
+    resolved: bool = True
+
+
+class ErrorClearPayload(BaseModel):
+    only_resolved: bool = False
+
+
+@app.get("/health")
+def health_check():
+    """Lightweight ping endpoint for Admin Console & external UptimeRobot monitoring."""
+    db_status = "down"
+    db_latency_ms = None
+    conn = None
+    t0 = time.perf_counter()
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+        cur.close()
+        db_status = "up"
+        db_latency_ms = int((time.perf_counter() - t0) * 1000)
+    except Exception as e:
+        record_error(
+            exc=e,
+            layer="SQL",
+            severity="critical",
+            endpoint="/health",
+            method="GET",
+            persist_db=False,
+        )
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    uptime_seconds = int(time.time() - SERVER_STARTED_AT)
+    return {
+        "status": "healthy" if db_status == "up" else "degraded",
+        "db": db_status,
+        "db_latency_ms": db_latency_ms,
+        "uptime_seconds": uptime_seconds,
+        "started_at_ist": SERVER_STARTED_IST,
+        "timestamp_ist": datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d %I:%M:%S %p IST"),
+    }
+
+
+@app.post("/api/client-error")
+def report_client_error(payload: ClientErrorPayload, request: Request):
+    """Rate-limited endpoint to capture winlens.online browser JS & Promise errors."""
+    rate_limiter.check("client_error", get_client_ip(request), limit=15, window_seconds=60)
+    msg = sanitize_text(payload.message, 420)
+    if not msg:
+        return {"status": "ignored"}
+    src_file = os.path.basename(urlparse(payload.source or "").path) or (payload.source or "winlens.online")
+    page_path = urlparse(payload.page or "").path or "/"
+    err_type = "PromiseRejection" if payload.kind == "promise_rejection" else "JavaScriptError"
+    err_id = record_error(
+        layer="FRONTEND",
+        severity="warning",
+        endpoint=f"PAGE {page_path}",
+        method="BROWSER",
+        error_type=err_type,
+        message=msg,
+        file_name=sanitize_text(src_file, 100),
+        line_no=max(0, int(payload.line or 0)),
+        func_name=f"col {max(0, int(payload.column or 0))}" if payload.column else "",
+    )
+    return {"status": "logged", "id": err_id}
+
+
+@app.get("/api/admin/error-logs", dependencies=[Depends(verify_admin_key)])
+def admin_get_error_logs():
+    logs = []
+    db_status = "up"
+    pending_payments = []
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT
+                id, fingerprint, layer, severity, endpoint, method,
+                file_name, line_no, func_name, code_line, error_type,
+                message, fix_hint, count, resolved,
+                TO_CHAR(first_seen AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM'),
+                TO_CHAR(last_seen AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM'),
+                last_seen
+            FROM error_logs
+            ORDER BY resolved ASC, last_seen DESC
+            LIMIT 100
+            """
+        )
+        for r in cur.fetchall():
+            last_dt = r[17]
+            if last_dt and last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=datetime.timezone.utc)
+            logs.append({
+                "id": r[0],
+                "fingerprint": r[1],
+                "layer": r[2],
+                "severity": r[3],
+                "endpoint": r[4] or "",
+                "method": r[5] or "",
+                "file_name": r[6] or "main.py",
+                "line_no": r[7] or 0,
+                "func_name": r[8] or "",
+                "code_line": r[9] or "",
+                "error_type": r[10] or "Error",
+                "message": r[11] or "",
+                "fix_hint": r[12] or "",
+                "count": r[13] or 1,
+                "resolved": bool(r[14]),
+                "first_seen": r[15] or "",
+                "last_seen": r[16] or "",
+                "last_seen_ts": last_dt.isoformat() if last_dt else "",
+            })
+
+        # Proactive watch: non-paid payment orders (failed / created / stuck)
+        cur.execute(
+            """
+            SELECT
+                po.order_id, po.studio_id, COALESCE(s.name, 'Unknown'),
+                po.plan_duration, po.amount, po.status,
+                TO_CHAR(po.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM')
+            FROM payment_orders po
+            LEFT JOIN studios s ON s.id = po.studio_id
+            WHERE LOWER(COALESCE(po.status, '')) != 'paid'
+            ORDER BY po.created_at DESC
+            LIMIT 20
+            """
+        )
+        for p in cur.fetchall():
+            pending_payments.append({
+                "order_id": p[0],
+                "studio_id": p[1],
+                "studio_name": p[2],
+                "plan_duration": p[3],
+                "amount_inr": round((p[4] or 0) / 100.0, 2) if (p[4] or 0) >= 10000 else (p[4] or 0),
+                "status": p[5] or "created",
+                "created_at": p[6] or "",
+            })
+        cur.close()
+    except Exception as e:
+        db_status = "down"
+        record_error(exc=e, layer="SQL", severity="critical", endpoint="/api/admin/error-logs", method="GET", persist_db=False)
+        with _error_mem_lock:
+            logs = sorted(_error_mem_logs.values(), key=lambda x: (x.get("resolved", False), x.get("last_seen_ts", "")), reverse=True)
+            logs.sort(key=lambda x: x.get("resolved", False))
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    # Merge any in-memory errors when DB is up? No, DB is source of truth when up.
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_ist_date = datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d")
+
+    hourly_counts = [0] * 24
+    hourly_labels = []
+    for h in range(23, -1, -1):
+        dt_h = (now_utc - datetime.timedelta(hours=h)).astimezone(IST_TZ)
+        hourly_labels.append(dt_h.strftime("%H"))
+
+    today_errors = 0
+    for item in logs:
+        if (item.get("last_seen") or "").startswith(now_ist_date):
+            today_errors += int(item.get("count", 1))
+        ts = item.get("last_seen_ts")
+        if ts:
+            try:
+                dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                diff_h = int((now_utc - dt).total_seconds() // 3600)
+                if 0 <= diff_h < 24:
+                    hourly_counts[23 - diff_h] += int(item.get("count", 1))
+            except Exception:
+                pass
+
+    unresolved_logs = [x for x in logs if not x.get("resolved")]
+    critical_count = sum(1 for x in unresolved_logs if x.get("severity") == "critical")
+    warning_count = sum(1 for x in unresolved_logs if x.get("severity") == "warning")
+
+    return {
+        "status": "success",
+        "logs": logs,
+        "summary": {
+            "total": len(logs),
+            "unresolved": len(unresolved_logs),
+            "critical": critical_count,
+            "warnings": warning_count,
+            "db_status": db_status,
+            "uptime_seconds": int(time.time() - SERVER_STARTED_AT),
+            "started_at_ist": SERVER_STARTED_IST,
+            "today_errors": today_errors,
+            "pending_payments_count": len(pending_payments),
+            "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
+        },
+        "hourly_24h": [
+            {"label": hourly_labels[i], "count": hourly_counts[i]}
+            for i in range(24)
+        ],
+        "pending_payments": pending_payments,
+    }
+
+
+@app.post("/api/admin/error-logs/resolve", dependencies=[Depends(verify_admin_key)])
+def admin_resolve_error_log(payload: ErrorResolvePayload):
+    with _error_mem_lock:
+        for item in _error_mem_logs.values():
+            if item.get("id") == payload.id:
+                item["resolved"] = payload.resolved
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("UPDATE error_logs SET resolved = %s WHERE id = %s", (payload.resolved, payload.id))
+        conn.commit()
+        return {"status": "success", "id": payload.id, "resolved": payload.resolved}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/api/admin/error-logs/clear", dependencies=[Depends(verify_admin_key)])
+def admin_clear_error_logs(payload: ErrorClearPayload):
+    with _error_mem_lock:
+        if payload.only_resolved:
+            for k in [k for k, v in _error_mem_logs.items() if v.get("resolved")]:
+                _error_mem_logs.pop(k, None)
+        else:
+            _error_mem_logs.clear()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if payload.only_resolved:
+            cur.execute("DELETE FROM error_logs WHERE resolved = TRUE")
+        else:
+            cur.execute("DELETE FROM error_logs")
+        conn.commit()
+        return {"status": "success"}
+    finally:
+        cur.close()
         conn.close()
