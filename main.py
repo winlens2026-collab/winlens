@@ -55,6 +55,11 @@ async def monitor_slow_requests(request: Request, call_next):
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     path = request.url.path
+    if 200 <= response.status_code < 400 and path != "/health":
+        _maybe_send_telegram_recovery(
+            endpoint=path,
+            verified_note=f"Live {request.method} request returned HTTP {response.status_code} ({int(elapsed_ms)}ms)",
+        )
     if elapsed_ms >= SLOW_REQUEST_THRESHOLD_MS and path not in ("/health", "/api/client-error"):
         record_error(
             layer="SLOW",
@@ -118,6 +123,7 @@ ERROR_LOG_MAX_ROWS = 100
 ERROR_LOG_RETENTION_DAYS = 14
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_RECOVERY_BOT_TOKEN = os.environ.get("TELEGRAM_RECOVERY_BOT_TOKEN", "").strip()
 
 _error_mem_lock = threading.Lock()
 _error_mem_logs = {}  # fingerprint -> dict (fallback when DB is unreachable)
@@ -144,6 +150,47 @@ def sanitize_text(val: str, max_len: int = 500) -> str:
     return s
 
 
+_HEALTH_DB_WAS_DOWN = False
+_TELEGRAM_ACTIVE_CRITICAL = {}
+
+
+def _maybe_send_telegram_recovery(endpoint: str, verified_note: str):
+    """Send a REAL Telegram recovery message ONLY if a CRITICAL alert was actually sent for this endpoint."""
+    if not endpoint or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    with _error_mem_lock:
+        prev = _TELEGRAM_ACTIVE_CRITICAL.pop(endpoint, None)
+    if not prev:
+        return
+    ts_now = datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d %I:%M:%S %p IST")
+    _send_telegram_text(
+        f"✅ WinLens Error Fixed / Recovered\n"
+        f"Layer: {prev.get('layer', 'BACKEND')} | {endpoint}\n"
+        f"Previous: {prev.get('error_type', 'Error')} ({prev.get('file_name', 'main.py')} · Line {prev.get('line_no', 0)})\n"
+        f"Verified: {verified_note}\n"
+        f"Time: {ts_now}",
+        use_recovery_bot=True,
+    )
+
+
+def _send_telegram_text(text: str, use_recovery_bot: bool = False):
+    token = (TELEGRAM_RECOVERY_BOT_TOKEN or TELEGRAM_BOT_TOKEN) if use_recovery_bot else TELEGRAM_BOT_TOKEN
+    if not token or not TELEGRAM_CHAT_ID:
+        return
+
+    def _worker():
+        try:
+            http_requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def _send_telegram_alert(entry: dict):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
@@ -154,6 +201,16 @@ def _send_telegram_alert(entry: dict):
     if now - _telegram_last_sent.get(fp, 0) < 300:
         return
     _telegram_last_sent[fp] = now
+    ep_key = (entry.get("endpoint") or "").strip()
+    if ep_key:
+        with _error_mem_lock:
+            _TELEGRAM_ACTIVE_CRITICAL[ep_key] = {
+                "layer": entry.get("layer", "BACKEND"),
+                "error_type": entry.get("error_type", "Error"),
+                "file_name": entry.get("file_name", "main.py"),
+                "line_no": entry.get("line_no", 0),
+                "since": now,
+            }
 
     def _worker():
         try:
@@ -603,21 +660,54 @@ class PooledConn:
         except Exception:
             pass
 
+def _create_db_pool():
+    return ThreadedConnectionPool(
+        minconn=1,
+        maxconn=15,
+        dsn=DATABASE_URL,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
 def get_db_connection():
     global _db_pool
     if not DATABASE_URL:
         raise Exception("DATABASE_URL is not set!")
-    if _db_pool is None:
-        _db_pool = ThreadedConnectionPool(minconn=1, maxconn=15, dsn=DATABASE_URL)
-    conn = _db_pool.getconn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT 1")
-        cur.close()
-    except Exception:
-        _db_pool.putconn(conn, close=True)
-        conn = _db_pool.getconn()
-    return PooledConn(_db_pool, conn)
+    last_err = None
+    for attempt in range(3):
+        if _db_pool is None or getattr(_db_pool, "closed", False):
+            _db_pool = _create_db_pool()
+        conn = None
+        try:
+            conn = _db_pool.getconn()
+            if getattr(conn, "closed", 0):
+                _db_pool.putconn(conn, close=True)
+                conn = None
+                continue
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.close()
+            return PooledConn(_db_pool, conn)
+        except Exception as e:
+            last_err = e
+            if conn is not None:
+                try:
+                    _db_pool.putconn(conn, close=True)
+                except Exception:
+                    pass
+            # On final failure before last retry, rebuild pool to clear stale Neon SSL sockets
+            if attempt >= 1:
+                try:
+                    _db_pool.closeall()
+                except Exception:
+                    pass
+                _db_pool = None
+                time.sleep(0.3)
+    raise last_err
 
 
 def init_db():
@@ -2370,19 +2460,40 @@ class ErrorClearPayload(BaseModel):
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     """Lightweight ping endpoint for Admin Console & external UptimeRobot monitoring."""
+    global _HEALTH_DB_WAS_DOWN
     db_status = "down"
     db_latency_ms = None
     conn = None
     t0 = time.perf_counter()
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT 1")
-        cur.fetchone()
-        cur.close()
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
+        except Exception:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
         db_status = "up"
         db_latency_ms = int((time.perf_counter() - t0) * 1000)
+        if _HEALTH_DB_WAS_DOWN:
+            _HEALTH_DB_WAS_DOWN = False
+            _maybe_send_telegram_recovery(
+                endpoint="/health",
+                verified_note=f"Live SELECT 1 passed — Database back UP ({db_latency_ms}ms)",
+            )
     except Exception as e:
+        _HEALTH_DB_WAS_DOWN = True
         record_error(
             exc=e,
             layer="SQL",
