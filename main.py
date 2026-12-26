@@ -2232,17 +2232,19 @@ def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
 # ADMIN API ROUTES
 # ==========================================
 def verify_admin_key(request: Request, x_admin_key: str = Header(default="")):
-    rate_limiter.check("admin", get_client_ip(request), limit=30, window_seconds=60)
+    client_ip = get_client_ip(request)
+    rate_limiter.check("admin", client_ip, limit=30, window_seconds=60)
     if not ADMIN_SECRET_KEY or not hmac.compare_digest(
         x_admin_key.encode("utf-8"), ADMIN_SECRET_KEY.encode("utf-8")
     ):
+        user_agent = (request.headers.get("user-agent") or "unknown")[:120]
         record_error(
             layer="SECURITY",
             severity="warning",
             endpoint=request.url.path,
             method=request.method,
             error_type="InvalidAdminKey",
-            message="Failed admin login attempt with invalid X-Admin-Key",
+            message=f"Failed admin login attempt with invalid X-Admin-Key | IP: {client_ip} | UA: {user_agent}",
             file_name="main.py",
         )
         raise HTTPException(status_code=401, detail="Invalid Admin Key")
