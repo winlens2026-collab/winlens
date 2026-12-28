@@ -879,7 +879,7 @@ def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
     if not row:
         return "free"
     plan_type, plan_expiry = row[0] or "free", row[1]
-    if plan_type == "pro" and plan_expiry is not None:
+    if plan_type in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") and plan_expiry is not None:
         cursor.execute("SELECT CURRENT_TIMESTAMP > %s", (plan_expiry,))
         expired = cursor.fetchone()[0]
         if expired:
@@ -1938,8 +1938,22 @@ def create_payment_order(
     auth: dict = Depends(require_studio)
 ):
     studio_id = auth["sub"]
-    clean_plan = "yearly" if plan_type == "yearly" else "monthly"
-    amount = 499900 if clean_plan == "yearly" else 69900
+    PLAN_AMOUNTS = {
+        "monthly": 69900,
+        "pro": 69900,
+        "yearly": 499900,
+        "pro_yearly": 499900,
+        "plus_monthly": 149900,
+        "plus_yearly": 1199900,
+    }
+    raw_plan = (plan_type or "monthly").strip().lower()
+    if raw_plan == "pro":
+        clean_plan = "monthly"
+    elif raw_plan in PLAN_AMOUNTS:
+        clean_plan = raw_plan
+    else:
+        raise HTTPException(status_code=400, detail="Invalid plan_type")
+    amount = PLAN_AMOUNTS[clean_plan]
     order_data = {
         "amount": amount,
         "currency": "INR",
@@ -1986,10 +2000,18 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             "UPDATE payment_orders SET status = 'paid', payment_id = %s WHERE order_id = %s AND status != 'paid'",
             (payment_id, order_id)
         )
-        interval = "1 year" if db_plan_duration == "yearly" else "1 month"
+        REDEEM_MAP = {
+            "monthly": ("pro", "1 month"),
+            "pro": ("pro", "1 month"),
+            "yearly": ("pro_yearly", "1 year"),
+            "pro_yearly": ("pro_yearly", "1 year"),
+            "plus_monthly": ("plus_monthly", "1 month"),
+            "plus_yearly": ("plus_yearly", "1 year"),
+        }
+        new_db_plan, interval = REDEEM_MAP.get(db_plan_duration, ("pro", "1 month"))
         cursor.execute(
-            f"UPDATE studios SET plan_type = 'pro', plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
-            (studio_id,)
+            f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+            (new_db_plan, studio_id)
         )
         conn.commit()
         return db_plan_duration
@@ -2027,7 +2049,7 @@ def verify_payment(
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
     redeemed_plan = _redeem_paid_order(razorpay_order_id, studio_id, razorpay_payment_id)
-    return {"status": "success", "message": f"Upgraded to Pro ({redeemed_plan})!"}
+    return {"status": "success", "message": f"Upgraded successfully ({redeemed_plan})!"}
 
 
 @app.post("/api/studio/check-payment-status")
@@ -2116,7 +2138,7 @@ def get_all_photos(event_id: str, auth: dict = Depends(require_client_or_studio)
         photos = [r[0] for r in cursor.fetchall()]
 
         if not photos:  # legacy fallback
-            if plan_type in ('pro', 'developer'):
+            if plan_type in ('pro', 'pro_yearly', 'plus_monthly', 'plus_yearly', 'developer'):
                 next_cursor = None
                 for _ in range(10):
                     resources = cloudinary.api.resources(
@@ -2289,14 +2311,12 @@ def admin_get_studios():
         exp = s[7]
         if p == "free":
             dur = "Lifetime"
-        elif p == "plus_yearly":
+        elif p in ("plus_yearly", "pro_yearly"):
             dur = "1 Year"
-        elif p == "plus_monthly":
+        elif p in ("plus_monthly", "pro"):
             dur = "1 Month"
-        elif p == "pro":
-            dur = "Pro"
         elif p == "developer":
-            dur = "Developer"
+            dur = "No Expiry"
         else:
             dur = p.replace("_", " ").title()
         result.append({
@@ -2318,19 +2338,36 @@ def admin_get_studios():
 def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     plan_type = plan_type.strip().lower()
     email = email.strip().lower()
-    if plan_type not in ("free", "pro", "developer", "plus_monthly", "plus_yearly"):
-        raise HTTPException(status_code=400, detail="plan_type must be free, pro, plus_monthly, plus_yearly or developer")
+    if plan_type not in ("free", "pro", "pro_yearly", "developer", "plus_monthly", "plus_yearly"):
+        raise HTTPException(status_code=400, detail="plan_type must be free, pro, pro_yearly, plus_monthly, plus_yearly or developer")
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        if plan_type == 'free':
-            cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = NULL WHERE email = %s", (plan_type, email))
-        elif plan_type == 'plus_yearly':
-            cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s", (plan_type, email))
+        if plan_type in ('free', 'developer'):
+            cursor.execute(
+                "UPDATE studios SET plan_type = %s, plan_expiry = NULL WHERE email = %s "
+                "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
+                (plan_type, email)
+            )
+            dur = "Lifetime" if plan_type == 'free' else "No Expiry"
+        elif plan_type in ('plus_yearly', 'pro_yearly'):
+            cursor.execute(
+                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s "
+                "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
+                (plan_type, email)
+            )
+            dur = "1 Year"
         else:
-            cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s", (plan_type, email))
+            cursor.execute(
+                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s "
+                "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
+                (plan_type, email)
+            )
+            dur = "1 Month"
+        row = cursor.fetchone()
+        new_exp = row[0] if row else None
         conn.commit()
-        return {"status": "success"}
+        return {"status": "success", "plan": plan_type, "plan_duration": dur, "expiry_date": new_exp}
     except Exception as e:
         conn.rollback()
         record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
