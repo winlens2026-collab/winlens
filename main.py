@@ -35,7 +35,7 @@ import razorpay
 import boto3
 from botocore.exceptions import ClientError
 
-app = FastAPI(title="WinLens Backend")
+app = FastAPI(title="WinLens Backend", docs_url=None, redoc_url=None, openapi_url=None)
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -48,6 +48,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=()")
+    return response
+
+
+@app.get("/ping")
+def ping():
+    return {"ok": True}
 
 @app.middleware("http")
 async def monitor_slow_requests(request: Request, call_next):
@@ -522,6 +536,9 @@ class RateLimiter:
         cutoff = now - window_seconds
         full_key = f"{bucket}:{key}"
         with self._lock:
+            if len(self._hits) > 5000:
+                for k in [k for k, v in self._hits.items() if not v or v[-1] < now - 3600]:
+                    del self._hits[k]
             recent = [t for t in self._hits[full_key] if t > cutoff]
             if len(recent) >= limit:
                 self._hits[full_key] = recent
@@ -2192,7 +2209,8 @@ def get_guest_event_info(event_id: str):
 
 
 @app.post("/api/guest/search")
-def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
+def guest_search(request: Request, event_id: str = Form(...), selfie: UploadFile = File(...)):
+    rate_limiter.check("guest_ip", get_client_ip(request), limit=120, window_seconds=60)
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
@@ -2200,6 +2218,7 @@ def guest_search(event_id: str = Form(...), selfie: UploadFile = File(...)):
     conn.close()
     if not row or not row[0]:
         raise HTTPException(status_code=404, detail="Event or Collection not found")
+    rate_limiter.check("guest_event", event_id, limit=300, window_seconds=60)
     collection_id = row[0]
 
     selfie_bytes = selfie.file.read(10 * 1024 * 1024 + 1)
@@ -2283,13 +2302,15 @@ def admin_get_studios():
 def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     plan_type = plan_type.strip().lower()
     email = email.strip().lower()
-    if plan_type not in ("free", "pro", "developer"):
-        raise HTTPException(status_code=400, detail="plan_type must be free, pro or developer")
+    if plan_type not in ("free", "pro", "developer", "plus_monthly", "plus_yearly"):
+        raise HTTPException(status_code=400, detail="plan_type must be free, pro, plus_monthly, plus_yearly or developer")
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         if plan_type == 'free':
             cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = NULL WHERE email = %s", (plan_type, email))
+        elif plan_type == 'plus_yearly':
+            cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s", (plan_type, email))
         else:
             cursor.execute("UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s", (plan_type, email))
         conn.commit()
