@@ -2285,15 +2285,31 @@ def admin_get_studios():
 
     result = []
     for s in studios:
+        p = (s[3] or "free").strip().lower()
+        exp = s[7]
+        if p == "free":
+            dur = "Lifetime"
+        elif p == "plus_yearly":
+            dur = "1 Year"
+        elif p == "plus_monthly":
+            dur = "1 Month"
+        elif p == "pro":
+            dur = "Pro"
+        elif p == "developer":
+            dur = "Developer"
+        else:
+            dur = p.replace("_", " ").title()
         result.append({
             "id": s[0],
             "name": s[1],
             "email": s[2],
-            "plan": s[3] or "free",
+            "plan": p,
             "photos": s[4] or 0,
             "cloud_name": s[5] or "No Cloud",
             "created_at": s[6] or "N/A",
-            "plan_expiry": s[7] or ("Lifetime" if s[3] == "pro" else "N/A")
+            "plan_expiry": exp or ("Lifetime" if p == "free" else "N/A"),
+            "plan_duration": dur,
+            "expiry_date": exp
         })
     return {"status": "success", "studios": result}
 
