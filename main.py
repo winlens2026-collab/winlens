@@ -1569,6 +1569,7 @@ def register_uploaded_photo(
     event_id: str = Form(...),
     photo_url: str = Form(...),
     photo_hash: str = Form(...),
+    skip_ai: str = Form(default="0"),
     auth: dict = Depends(require_studio)
 ):
     conn = get_db_connection()
@@ -1647,21 +1648,22 @@ def register_uploaded_photo(
         conn.close()
 
     faces_count = 0
-    try:
-        face_ids = rekognition_index_faces_from_url(collection_id, photo_url)
-        faces_count = len(face_ids)
-        if face_ids:
-            conn3 = get_db_connection()
-            cur3 = conn3.cursor()
-            for fid in face_ids:
-                cur3.execute(
-                    "INSERT INTO photo_faces (id, event_id, photo_url, face_id, photo_hash) VALUES (%s, %s, %s, %s, %s)",
-                    (uuid.uuid4().hex, event_id, photo_url, fid, photo_hash)
-                )
-            conn3.commit()
-            conn3.close()
-    except Exception as e:
-        print(f"Face indexing warning: {e}")
+    if str(skip_ai).strip() != "1":
+        try:
+            face_ids = rekognition_index_faces_from_url(collection_id, photo_url)
+            faces_count = len(face_ids)
+            if face_ids:
+                conn3 = get_db_connection()
+                cur3 = conn3.cursor()
+                for fid in face_ids:
+                    cur3.execute(
+                        "INSERT INTO photo_faces (id, event_id, photo_url, face_id, photo_hash) VALUES (%s, %s, %s, %s, %s)",
+                        (uuid.uuid4().hex, event_id, photo_url, fid, photo_hash)
+                    )
+                conn3.commit()
+                conn3.close()
+        except Exception as e:
+            print(f"Face indexing warning: {e}")
 
     return {"status": "success", "url": photo_url, "faces_detected": faces_count}
 
