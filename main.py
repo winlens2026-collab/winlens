@@ -3016,3 +3016,9 @@ def admin_clear_error_logs(payload: ErrorClearPayload):
     finally:
         cur.close()
         conn.close()
+
+
+# WinLens Automated Forgot Password (/api/auth/forgot-password, /api/auth/reset-password)
+from winlens_password_reset import router as winlens_reset_router, configure_password_reset
+configure_password_reset(get_db_connection, hash_password)
+app.include_router(winlens_reset_router)
