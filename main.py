@@ -1967,7 +1967,7 @@ def create_payment_order(
         "plus_monthly": "plus_monthly",
         "plus_yearly": "plus_yearly",
     }
-    PLAN_RANK = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4}
+    PLAN_RANK = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4, "developer": 99}
     target_db_plan = TARGET_DB_PLAN.get(clean_plan, "pro")
     chk_conn = get_db_connection()
     try:
@@ -2040,7 +2040,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
         cur_plan_row = cursor.fetchone()
         cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
-        plan_rank = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4}
+        plan_rank = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4, "developer": 99}
         if cur_plan == new_db_plan:
             cursor.execute(
                 f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
@@ -2048,6 +2048,16 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             )
         elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
             logger.warning(f"Skipped accidental downgrade for studio {studio_id}: keeping {cur_plan} instead of {new_db_plan}")
+            record_error(
+                layer="API",
+                severity="critical",
+                endpoint="/api/studio/verify-payment",
+                method="POST",
+                error_type="DowngradeOrderPaid",
+                message=f"Studio {studio_id} paid order {order_id} ({new_db_plan}) while on {cur_plan}. Plan kept unchanged; manual extend/refund check needed.",
+                file_name="main.py",
+                fix_hint="Verify payment in Razorpay and manually extend or refund this studio.",
+            )
         else:
             cursor.execute(
                 f"UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
