@@ -241,6 +241,10 @@ def _check_rate_limit(ip: str) -> bool:
     now = time.monotonic()
     cutoff = now - RATE_LIMIT_WINDOW_SECONDS
     with _rate_lock:
+        if len(_rate_buckets) > 1000:
+            stale_ips = [k for k, v in _rate_buckets.items() if not v or v[-1] < cutoff]
+            for k in stale_ips:
+                _rate_buckets.pop(k, None)
         bucket = _rate_buckets.setdefault(ip, deque())
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
