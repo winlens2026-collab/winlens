@@ -540,7 +540,7 @@ class RateLimiter:
         cutoff = now - window_seconds
         full_key = f"{bucket}:{key}"
         with self._lock:
-            if len(self._hits) > 5000:
+            if len(self._hits) > 2000:
                 for k in [k for k, v in self._hits.items() if not v or v[-1] < now - 3600]:
                     del self._hits[k]
             recent = [t for t in self._hits[full_key] if t > cutoff]
@@ -558,6 +558,9 @@ rate_limiter = RateLimiter()
 
 
 def get_client_ip(request: Request) -> str:
+    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+    if cf_ip:
+        return cf_ip
     xff = request.headers.get("x-forwarded-for", "")
     if xff:
         return xff.split(",")[0].strip()
@@ -684,7 +687,7 @@ class PooledConn:
 def _create_db_pool():
     return ThreadedConnectionPool(
         minconn=1,
-        maxconn=15,
+        maxconn=25,
         dsn=DATABASE_URL,
         connect_timeout=10,
         keepalives=1,
@@ -720,14 +723,9 @@ def get_db_connection():
                     _db_pool.putconn(conn, close=True)
                 except Exception:
                     pass
-            # On final failure before last retry, rebuild pool to clear stale Neon SSL sockets
+            # Discard only the stale connection instead of closeall() so active concurrent requests stay healthy
             if attempt >= 1:
-                try:
-                    _db_pool.closeall()
-                except Exception:
-                    pass
-                _db_pool = None
-                time.sleep(0.3)
+                time.sleep(0.25)
     raise last_err
 
 
@@ -1112,7 +1110,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "plan_type": active_plan,
         "photos_uploaded": photos_uploaded or 0,
         "free_limit": FREE_PHOTO_LIMIT,
-        "plan_expiry": expiry_str if active_plan == "pro" else None,
+        "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(c_name and a_key and a_secret),
     }
 
@@ -1190,7 +1188,7 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             "plan_type": active_plan,
             "photos_uploaded": photos_uploaded or 0,
             "free_limit": FREE_PHOTO_LIMIT,
-            "plan_expiry": expiry_str if active_plan == "pro" else None,
+            "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
             "cloudinary_connected": cloudinary_connected,
         }
     finally:
@@ -1319,7 +1317,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "plan_type": active_plan,
         "photos_uploaded": row[1] or 0,
         "free_limit": FREE_PHOTO_LIMIT,
-        "plan_expiry": row[2] if active_plan == "pro" else None,
+        "plan_expiry": row[2] if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
     }
 
@@ -1908,7 +1906,10 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
             rekognition_delete_collection(collection_id)
 
         try:
-            cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
+            for _ in range(10):
+                del_res = cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
+                if not (isinstance(del_res, dict) and del_res.get("partial")):
+                    break
         except Exception as e:
             print(f"Cloudinary cleanup warning for event {event_id}: {e}")
 
@@ -2015,10 +2016,19 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             "plus_yearly": ("plus_yearly", "1 year"),
         }
         new_db_plan, interval = REDEEM_MAP.get(db_plan_duration, ("pro", "1 month"))
-        cursor.execute(
-            f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
-            (new_db_plan, studio_id)
-        )
+        cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
+        cur_plan_row = cursor.fetchone()
+        cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
+        if cur_plan == new_db_plan:
+            cursor.execute(
+                f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+                (new_db_plan, studio_id)
+            )
+        else:
+            cursor.execute(
+                f"UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
+                (new_db_plan, studio_id)
+            )
         conn.commit()
         return db_plan_duration
     except HTTPException:
@@ -2410,6 +2420,8 @@ def admin_delete_studio(email: str = Form(...)):
         cursor.execute("DELETE FROM studios WHERE id = %s", (studio_id,))
         conn.commit()
         return {"status": "success", "message": "Studio and all related data deleted"}
+    except HTTPException:
+        raise
     except Exception as e:
         conn.rollback()
         record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
