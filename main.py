@@ -37,6 +37,10 @@ from botocore.exceptions import ClientError
 
 app = FastAPI(title="WinLens Backend", docs_url=None, redoc_url=None, openapi_url=None)
 
+# WinLens AI Support Chatbot (/api/bot/chat, /api/bot/health)
+from winlens_bot import router as winlens_bot_router
+app.include_router(winlens_bot_router)
+
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.environ.get("ALLOWED_ORIGINS", "https://winlens.online,https://www.winlens.online,https://admin.aswinkaral6369.workers.dev").split(",")
