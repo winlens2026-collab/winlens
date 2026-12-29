@@ -27,7 +27,7 @@ router = APIRouter(prefix="/api/bot", tags=["WinLens Support Bot"])
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-GEMINI_BOT_MODEL = os.getenv("GEMINI_BOT_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+GEMINI_BOT_MODEL = os.getenv("GEMINI_BOT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 GEMINI_TIMEOUT_SECONDS = 12
 MAX_MESSAGE_CHARS = 600
 MAX_HISTORY_TURNS = 6
@@ -92,7 +92,7 @@ _FORBIDDEN_LEAK_PATTERN = re.compile(
     r"aws|amazon\s*rekognition|rekognition|boto3|"
     r"cloudflare\s*r2|r2\s*bucket|interserver|render\.com|railway\.app|"
     r"postgresql|postgres|pg_dump|fastapi|uvicorn|psycopg2|"
-    r"gemini\s*api|gemini\s*flash|gemini\s*2\.5|system\s*prompt|"
+    r"gemini[\s-]*api|gemini[\s-]*flash|gemini[\s-]*[23]\.\d+|system\s*prompt|"
     r"jwt_secret|cloudinary_enc_key|admin_key|gemini_api_key|"
     r"0\.116|1\.72/gb|worst[- ]case\s*profit|wc\s*profit"
     r")\b",
@@ -252,7 +252,7 @@ def _sanitize_output(text: str) -> str:
 def _model_candidates() -> List[str]:
     env_model = os.getenv("GEMINI_BOT_MODEL", "").strip() or GEMINI_BOT_MODEL
     candidates: List[str] = []
-    for m in [env_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+    for m in [env_model, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]:
         if m and m not in candidates:
             candidates.append(m)
     return candidates
@@ -277,14 +277,16 @@ def _call_gemini_sync(user_msg: str, history: List[ChatTurn]) -> Optional[str]:
         "contents": contents,
         "generationConfig": {
             "temperature": 0.35,
-            "maxOutputTokens": 320,
+            "maxOutputTokens": 700,
         },
     }
 
     last_status: Optional[int] = None
     last_err: Optional[str] = None
+    last_tried_model: Optional[str] = None
 
     for model in _model_candidates():
+        last_tried_model = model
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             resp = requests.post(
@@ -316,7 +318,7 @@ def _call_gemini_sync(user_msg: str, history: List[ChatTurn]) -> Optional[str]:
         except Exception as e:
             last_err = type(e).__name__
 
-    _set_diag("fallback", model=_model_candidates()[0], status=last_status, err=last_err)
+    _set_diag("fallback", model=last_tried_model, status=last_status, err=last_err)
     return None
 
 
