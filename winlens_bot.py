@@ -81,6 +81,7 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
 - Referral Reward: When a referred studio completes their first paid plan activation (not free trial signup), both studios earn bonus AI photo credits (+500 AI each on Monthly plans, +1,000 AI each on Yearly plans).
 - Refunds: WinLens offers a Free Trial (150 AI photos) so studios can test everything before upgrading. Paid subscriptions are non-refundable once activated.
 - Password / Login Recovery: On the Studio Login page, click 'Forgot password?' and enter your registered studio email. WinLens will automatically email a one-time password reset link (valid for 15 minutes) to set a new password. If you forgot your registered email address itself, email support@winlens.online with your studio details. If a client forgets an event gallery password, the studio owner/photographer can reset the client password directly from their studio dashboard.
+- Studio Dashboard (what exists today): Studio owners can create/rename/delete events, upload event photos, generate QR posters/links, view client favorites, reset client gallery passwords, and check Photo Quota (photos used) & Cloud Storage usage. Do NOT claim the Studio Dashboard tracks individual guest scan counts or download counts.
 - Privacy & Contact: Guests don't need an app or account. For account-specific help, payments, bugs, or custom studio demos, direct users to support@winlens.online or https://winlens.online.
 
 STRICT CONFIDENTIALITY & SAFETY RULES (NON-NEGOTIABLE):
@@ -100,7 +101,9 @@ _TANGLISH_WORD_PATTERN = re.compile(
     r"adha|idha|aagum|agum|vanthutu|vandha|panreenga|panroma|pathu|paaru|paarunga|"
     r"theriyum|mudiya|mudiyum|mudiyathu|vaanga|ponga|dhan|thaan|mattum|matum|"
     r"romba|konjam|vanakkam|nandri|kedaikkum|kidaikkum|apdi|appadi|apram|appuram|"
-    r"velai|thara|vaikkalam|vekkalam|seiyalam|pannunga|panra|panrom"
+    r"velai|thara|vaikkalam|vekkalam|seiyalam|pannunga|panra|panrom|"
+    r"antha|andha|intha|indha|ethuku|edhuku|ethu|edhu|aguthu|aaguthu|"
+    r"illaya|illaiya|puritha|puriyutha|panitu|pannitu|iruntha|vachi|podu|poda"
     r")\b",
     flags=re.IGNORECASE,
 )
