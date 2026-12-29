@@ -1960,6 +1960,27 @@ def create_payment_order(
         clean_plan = raw_plan
     else:
         raise HTTPException(status_code=400, detail="Invalid plan_type")
+    TARGET_DB_PLAN = {
+        "monthly": "pro",
+        "yearly": "pro_yearly",
+        "pro_yearly": "pro_yearly",
+        "plus_monthly": "plus_monthly",
+        "plus_yearly": "plus_yearly",
+    }
+    PLAN_RANK = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4}
+    target_db_plan = TARGET_DB_PLAN.get(clean_plan, "pro")
+    chk_conn = get_db_connection()
+    try:
+        chk_cur = chk_conn.cursor()
+        active_plan = check_and_sync_plan(chk_cur, chk_conn, studio_id)
+        if PLAN_RANK.get(active_plan, 0) > PLAN_RANK.get(target_db_plan, 0):
+            raise HTTPException(
+                status_code=400,
+                detail="You already have an active higher plan. Please contact support@winlens.online to change your plan."
+            )
+    finally:
+        chk_conn.close()
+
     amount = PLAN_AMOUNTS[clean_plan]
     order_data = {
         "amount": amount,
@@ -2019,11 +2040,14 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
         cur_plan_row = cursor.fetchone()
         cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
+        plan_rank = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4}
         if cur_plan == new_db_plan:
             cursor.execute(
                 f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
                 (new_db_plan, studio_id)
             )
+        elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
+            logger.warning(f"Skipped accidental downgrade for studio {studio_id}: keeping {cur_plan} instead of {new_db_plan}")
         else:
             cursor.execute(
                 f"UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
