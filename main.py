@@ -2557,15 +2557,15 @@ def admin_extend_days(email: str = Form(...), days: int = Form(...)):
 @app.post("/api/admin/add-bonus-credits", dependencies=[Depends(verify_admin_key)])
 def admin_add_bonus_credits(email: str = Form(...), credits: int = Form(...)):
     email = email.strip().lower()
-    if credits < 1 or credits > 10000:
-        raise HTTPException(status_code=400, detail="credits must be between 1 and 10000")
+    if credits == 0 or credits < -10000 or credits > 10000:
+        raise HTTPException(status_code=400, detail="credits must be between -10000 and 10000 (non-zero)")
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
             """
             UPDATE studios
-            SET bonus_photo_credits = COALESCE(bonus_photo_credits, 0) + %s
+            SET bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) + %s)
             WHERE email = %s
             RETURNING COALESCE(bonus_photo_credits, 0)
             """,
@@ -2584,6 +2584,34 @@ def admin_add_bonus_credits(email: str = Form(...), credits: int = Form(...)):
     except Exception as e:
         conn.rollback()
         record_error(exc=e, layer="BACKEND", severity="critical", endpoint="/api/admin/add-bonus-credits", method="POST")
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/reset-bonus-credits", dependencies=[Depends(verify_admin_key)])
+def admin_reset_bonus_credits(email: str = Form(...)):
+    email = email.strip().lower()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "UPDATE studios SET bonus_photo_credits = 0 WHERE email = %s RETURNING COALESCE(bonus_photo_credits, 0)",
+            (email,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="Studio not found")
+        conn.commit()
+        return {"status": "success", "email": email, "bonus_credits": 0}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="/api/admin/reset-bonus-credits", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
