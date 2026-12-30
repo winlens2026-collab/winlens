@@ -2126,6 +2126,89 @@ def check_payment_status(
         raise HTTPException(status_code=500, detail="Payment status check failed. Please try again.")
 
 
+@app.post("/api/payments/razorpay-webhook")
+async def razorpay_webhook(request: Request):
+    """Server-to-server Razorpay webhook (HMAC-SHA256 verified, amount-matched, idempotent)."""
+    import json
+    import hmac as _hmac
+    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    if not webhook_secret:
+        raise HTTPException(status_code=503, detail="Webhook secret not configured")
+
+    raw_body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature", "").strip()
+    expected = _hmac.new(
+        webhook_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not signature or not _hmac.compare_digest(expected, signature):
+        record_error(
+            layer="API",
+            severity="warning",
+            endpoint="/api/payments/razorpay-webhook",
+            method="POST",
+            error_type="InvalidWebhookSignature",
+            message="Rejected Razorpay webhook with missing or invalid signature.",
+            file_name="main.py",
+        )
+        raise HTTPException(status_code=400, detail="Invalid webhook signature")
+
+    try:
+        event_data = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    event_name = (event_data.get("event") or "").strip()
+    if event_name not in ("payment.captured", "order.paid"):
+        return {"status": "ignored", "event": event_name}
+
+    payload = event_data.get("payload") or {}
+    payment_entity = (payload.get("payment") or {}).get("entity") or {}
+    order_entity = (payload.get("order") or {}).get("entity") or {}
+
+    order_id = (payment_entity.get("order_id") or order_entity.get("id") or "").strip()
+    payment_id = (payment_entity.get("id") or "webhook_paid").strip()
+    amount_paid = payment_entity.get("amount") if payment_entity.get("amount") is not None else order_entity.get("amount_paid")
+
+    if not order_id:
+        return {"status": "ignored", "reason": "missing_order_id"}
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT studio_id, amount FROM payment_orders WHERE order_id = %s",
+            (order_id,),
+        )
+        order_row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not order_row:
+        return {"status": "ignored", "reason": "unknown_order"}
+
+    db_studio_id, db_amount = order_row
+    if amount_paid is not None and db_amount is not None:
+        try:
+            if int(amount_paid) != int(db_amount):
+                record_error(
+                    layer="API",
+                    severity="critical",
+                    endpoint="/api/payments/razorpay-webhook",
+                    method="POST",
+                    error_type="WebhookAmountMismatch",
+                    message=f"Order {order_id}: expected {db_amount} paise, received {amount_paid} paise.",
+                    file_name="main.py",
+                )
+                raise HTTPException(status_code=400, detail="Amount mismatch")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid amount")
+
+    redeemed_plan = _redeem_paid_order(order_id, db_studio_id, payment_id)
+    return {"status": "success", "event": event_name, "plan": redeemed_plan}
+
+
 # ==========================================
 # CLIENT & GUEST API ROUTES
 # ==========================================
