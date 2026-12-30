@@ -831,6 +831,7 @@ def init_db():
         "ALTER TABLE studios ADD COLUMN photos_uploaded INTEGER DEFAULT 0",
         "ALTER TABLE studios ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         "ALTER TABLE studios ADD COLUMN plan_expiry TIMESTAMP",
+        "ALTER TABLE studios ADD COLUMN bonus_photo_credits INTEGER DEFAULT 0",
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
@@ -1080,7 +1081,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE LOWER(email)=%s",
+        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE LOWER(email)=%s",
         (email,)
     )
     studio = cursor.fetchone()
@@ -1088,7 +1089,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret = studio
+    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits = studio
     is_valid, needs_rehash = verify_password(password, stored_pw)
     if not is_valid:
         conn.close()
@@ -1109,7 +1110,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "studio_name": studio_name,
         "plan_type": active_plan,
         "photos_uploaded": photos_uploaded or 0,
-        "free_limit": FREE_PHOTO_LIMIT,
+        "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
         "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(c_name and a_key and a_secret),
     }
@@ -1154,13 +1155,13 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE LOWER(email)=%s",
+            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE LOWER(email)=%s",
             (email,)
         )
         studio = cursor.fetchone()
         is_new = False
         if studio:
-            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret = studio
+            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits = studio
             active_plan = check_and_sync_plan(cursor, conn, studio_id)
             cloudinary_connected = bool(c_name and a_key and a_secret)
         else:
@@ -1175,6 +1176,7 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             conn.commit()
             active_plan = "free"
             photos_uploaded = 0
+            bonus_credits = 0
             expiry_str = None
             cloudinary_connected = False
 
@@ -1187,7 +1189,7 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             "studio_name": studio_name,
             "plan_type": active_plan,
             "photos_uploaded": photos_uploaded or 0,
-            "free_limit": FREE_PHOTO_LIMIT,
+            "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
             "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
             "cloudinary_connected": cloudinary_connected,
         }
@@ -1303,7 +1305,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
-        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret FROM studios WHERE id = %s",
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE id = %s",
         (studio_id,)
     )
     row = cursor.fetchone()
@@ -1316,7 +1318,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "studio_name": row[0],
         "plan_type": active_plan,
         "photos_uploaded": row[1] or 0,
-        "free_limit": FREE_PHOTO_LIMIT,
+        "free_limit": FREE_PHOTO_LIMIT + (row[6] or 0),
         "plan_expiry": row[2] if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
     }
@@ -1506,14 +1508,14 @@ def get_upload_signature(
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.id, s.photos_uploaded
+            SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0)
             FROM events e JOIN studios s ON e.studio_id = s.id
             WHERE e.id = %s
         ''', (event_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
-        prefix, c_name, a_key, a_secret, studio_id, photos_uploaded = row
+        prefix, c_name, a_key, a_secret, studio_id, photos_uploaded, bonus_credits = row
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
         if not (c_name and a_key and a_secret):
@@ -1530,7 +1532,7 @@ def get_upload_signature(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
-        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT:
+        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT + (bonus_credits or 0):
             raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
 
         timestamp = int(time.time())
@@ -1624,7 +1626,7 @@ def register_uploaded_photo(
                 """
                 UPDATE studios
                 SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, FREE_PHOTO_LIMIT)
@@ -1724,7 +1726,7 @@ def upload_photo(
                 """
                 UPDATE studios
                 SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, FREE_PHOTO_LIMIT)
@@ -2432,7 +2434,8 @@ def admin_get_studios():
         SELECT 
             id, name, email, plan_type, photos_uploaded, cloud_name, 
             TO_CHAR(created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM'),
-            TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') 
+            TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'),
+            COALESCE(bonus_photo_credits, 0) 
         FROM studios ORDER BY id DESC
     """)
     studios = cursor.fetchall()
@@ -2462,7 +2465,8 @@ def admin_get_studios():
             "created_at": s[6] or "N/A",
             "plan_expiry": exp or ("Lifetime" if p == "free" else "N/A"),
             "plan_duration": dur,
-            "expiry_date": exp
+            "expiry_date": exp,
+            "bonus_credits": s[8] or 0
         })
     return {"status": "success", "studios": result}
 
@@ -2504,6 +2508,82 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     except Exception as e:
         conn.rollback()
         record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/extend-days", dependencies=[Depends(verify_admin_key)])
+def admin_extend_days(email: str = Form(...), days: int = Form(...)):
+    email = email.strip().lower()
+    if days < 1 or days > 365:
+        raise HTTPException(status_code=400, detail="days must be between 1 and 365")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT plan_type FROM studios WHERE email = %s", (email,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Studio not found")
+        plan_type = (row[0] or "free").strip().lower()
+        if plan_type in ("free", "developer"):
+            raise HTTPException(status_code=400, detail="Only paid plans with expiry can be extended")
+        cursor.execute(
+            """
+            UPDATE studios
+            SET plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + make_interval(days => %s)
+            WHERE email = %s
+            RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
+            """,
+            (days, email)
+        )
+        updated = cursor.fetchone()
+        new_exp = updated[0] if updated else None
+        conn.commit()
+        return {"status": "success", "email": email, "days_added": days, "plan": plan_type, "expiry_date": new_exp}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="/api/admin/extend-days", method="POST")
+        logger.exception("Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/add-bonus-credits", dependencies=[Depends(verify_admin_key)])
+def admin_add_bonus_credits(email: str = Form(...), credits: int = Form(...)):
+    email = email.strip().lower()
+    if credits < 1 or credits > 10000:
+        raise HTTPException(status_code=400, detail="credits must be between 1 and 10000")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE studios
+            SET bonus_photo_credits = COALESCE(bonus_photo_credits, 0) + %s
+            WHERE email = %s
+            RETURNING COALESCE(bonus_photo_credits, 0)
+            """,
+            (credits, email)
+        )
+        row = cursor.fetchone()
+        if not row:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="Studio not found")
+        total_bonus = row[0] or 0
+        conn.commit()
+        return {"status": "success", "email": email, "credits_added": credits, "bonus_credits": total_bonus}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="/api/admin/add-bonus-credits", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
