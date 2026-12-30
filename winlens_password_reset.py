@@ -303,6 +303,20 @@ async def forgot_password(body: ForgotPasswordRequest, request: Request) -> Dict
                 (studio_id, real_email.lower(), token_hash, expires_at),
             )
             conn.commit()
+            # Best-effort cleanup of already-used or expired (>1h buffer) tokens.
+            # Runs after commit in its own try/except so active tokens and reset flow are never affected.
+            try:
+                cur.execute(
+                    "DELETE FROM password_reset_tokens "
+                    "WHERE used = TRUE OR expires_at < NOW() - INTERVAL '1 hour'"
+                )
+                conn.commit()
+            except Exception as cleanup_exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"[winlens_password_reset] cleanup skipped: {cleanup_exc}")
             cur.close()
             return (real_email, studio_name, raw_token)
         finally:
