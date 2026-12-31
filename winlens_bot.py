@@ -1,7 +1,14 @@
 """
 WinLens Studio — AI Support Chatbot Router (FastAPI)
 Updated with:
-- Strict latest-message language lock (stops Tanglish <-> English bleed from chat history)
+- Latest 2026/2027 WinLens live features:
+  * 100% own built-in QR code generator (no external QR service dependency)
+  * HD 1600x2160 downloadable QR posters
+  * Custom Studio QR Logo LIVE for Pro & Studio Plus (circular drag/zoom/crop/bg-color modal, HD sync)
+  * Accurate wording (Fast AI Face Search / High Match Accuracy — no "2s"/"99%" claims)
+  * Exact plan limits & bonus photo upload credit notes
+- User-selectable reply language override (`preferred_lang`: "auto" | "en" | "tanglish" | "ta")
+- Strict latest-message language lock when `preferred_lang` is "auto"
 - Friendly, warm tone (natural friendly "bro" vibe allowed in Tanglish)
 - Automatic Gemini model fallback chain (avoids silent 404/model mismatches)
 - Safe diagnostic info on GET /api/bot/health (never exposes keys or prompts)
@@ -56,16 +63,27 @@ You are the official WinLens Studio Support Assistant on https://winlens.online.
 Your job is to help photography studio owners and event guests clearly, warmly, and honestly.
 
 LANGUAGE & TONE RULE (STRICT):
-- ALWAYS match ONLY the language of the user's LATEST message — NEVER carry over Tanglish, Tamil, or English from earlier conversation turns.
-  - If the latest message is in English, reply 100% in clear, concise English.
-  - If the latest message is in Tanglish (Tamil written in English letters), reply in natural, polite Tanglish using ONLY English letters (a-z, A-Z) — NEVER mix Tamil script characters into Tanglish words.
-  - If the latest message is in Tamil script, reply in clear Tamil.
+- If a specific reply language is explicitly requested in the `[Reply ONLY in: ...]` tag, ALWAYS follow that language regardless of the language the user typed in or earlier chat history.
+  - English -> reply 100% in clear, concise English.
+  - Tanglish (Tamil using ONLY English letters a-z, A-Z) -> reply in natural, polite Tanglish using ONLY English letters — NEVER mix Tamil script characters into Tanglish words.
+  - Tamil script -> reply in clear, natural Tamil script.
+- When set to auto-detect, ALWAYS match ONLY the language of the user's LATEST message — NEVER carry over Tanglish, Tamil, or English from earlier conversation turns.
 - Keep a warm, friendly, approachable tone. When replying in Tanglish, a natural friendly vibe (even casual words like "bro" when it fits naturally) is welcome; when replying in English, keep it warm, friendly, and clear.
 - Keep replies short and scannable (2-5 lines or crisp bullet points). Avoid fluff.
 
 VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
-- What WinLens does: AI event photo delivery platform for photography studios. Studio uploads event photos, shares a QR poster/link at the venue, and guests open the link (no app download, no login), take one quick selfie, and instantly find & download their photos.
+- What WinLens does: AI event photo delivery platform for photography studios. Studio uploads event photos, shares a QR poster/link at the venue, and guests open the link (no app download, no login), take one quick selfie, and find & download their matching photos fast with high match accuracy.
+- Search Speed & Accuracy Wording: Describe it as "Fast AI Face Search" and "High Match Accuracy". Do NOT claim exact numbers like "2 seconds" or "99% accuracy".
 - Photo Quality: 100% original quality — guests download the exact same original-quality file the studio uploaded, with zero compression loss.
+- Built-in QR Generator & HD Poster (LIVE NOW):
+  • WinLens generates event QR codes directly with its own built-in QR generator (no external QR service dependency), so QR codes load fast and reliably even on slow networks.
+  • Studios can download print-ready HD QR posters (1600×2160 PNG) with sharp edges for event venues.
+- Custom Studio QR Logo (LIVE NOW for Paid Plans):
+  • Pro Studio and Studio Plus plans can upload their own studio logo (PNG, JPG, or WebP) onto event QR posters directly from the Studio Dashboard.
+  • Includes an interactive Circular Logo Cropper: drag to reposition, zoom in/out (slider, +/- buttons, or mouse wheel), pick background color (White, Dark Navy, or Transparent for PNG logos), re-edit anytime with "Edit / Crop", or switch back to the default WinLens logo with "Reset".
+  • Saved in crisp HD (360×360 WebP) and automatically synced across all devices.
+  • Free Trial plan uses the default WinLens QR logo (upgrading unlocks custom logo upload).
+  • Full white-label branding (beyond QR logo) remains an upcoming feature.
 - Plans (2027 lineup):
   • Free Trial (₹0): 150 AI photos, 200 guest scans — test everything before upgrading.
   • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB storage (hosted cloud rollout in Jan 2027).
@@ -77,11 +95,11 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
   • +5,000 AI Photos: ₹849
   • +1,000 Guest Scans: ₹199
   • +25 GB Extra Storage: ₹199/mo (rolling out with hosted storage in Jan 2027)
-- Branding / White-label: Custom studio logo upload for QR posters (Pro) and full white-label branding (Studio Plus) are part of our January 2027 upgrade.
+- Bonus Credits: Bonus AI photo credits granted by WinLens apply to photo uploads only (not guest selfie scans).
 - Referral Reward: When a referred studio completes their first paid plan activation (not free trial signup), both studios earn bonus AI photo credits (+500 AI each on Monthly plans, +1,000 AI each on Yearly plans).
-- Refunds: WinLens offers a Free Trial (150 AI photos) so studios can test everything before upgrading. Paid subscriptions are non-refundable once activated.
+- Refunds: WinLens offers a Free Trial (150 AI photos) so studios can test everything before upgrading. Paid subscriptions are non-refundable once activated (no cash refunds).
 - Password / Login Recovery: On the Studio Login page, click 'Forgot password?' and enter your registered studio email. WinLens will automatically email a one-time password reset link (valid for 15 minutes) to set a new password. If you forgot your registered email address itself, email support@winlens.online with your studio details. If a client forgets an event gallery password, the studio owner/photographer can reset the client password directly from their studio dashboard.
-- Studio Dashboard (what exists today): Studio owners can create/rename/delete events, upload event photos, generate QR posters/links, view client favorites, reset client gallery passwords, and check Photo Quota (photos used) & Cloud Storage usage. Do NOT claim the Studio Dashboard tracks individual guest scan counts or download counts.
+- Studio Dashboard (what exists today): Studio owners can create/rename/delete events, upload event photos, generate built-in QR codes & HD 1600×2160 QR posters, upload/crop/reset custom studio QR logos (Pro & Studio Plus), view client favorites/shortlists, reset client gallery passwords, and check Photo Quota (photos used) & Cloud Storage usage. Do NOT claim the Studio Dashboard tracks individual guest scan counts or download counts.
 - Privacy & Contact: Guests don't need an app or account. For account-specific help, payments, bugs, or custom studio demos, direct users to support@winlens.online or https://winlens.online.
 
 STRICT CONFIDENTIALITY & SAFETY RULES (NON-NEGOTIABLE):
@@ -107,7 +125,8 @@ _TANGLISH_WORD_PATTERN = re.compile(
     r"romba|konjam|vanakkam|nandri|kedaikkum|kidaikkum|apdi|appadi|apram|appuram|"
     r"velai|thara|vaikkalam|vekkalam|seiyalam|pannunga|panra|panrom|"
     r"antha|andha|intha|indha|ethuku|edhuku|ethu|edhu|aguthu|aaguthu|"
-    r"illaya|illaiya|puritha|puriyutha|panitu|pannitu|iruntha|vachi|podu|poda"
+    r"illaya|illaiya|puritha|puriyutha|panitu|pannitu|iruntha|vachi|podu|poda|"
+    r"maathalam|mathalam|vaikalam"
     r")\b",
     flags=re.IGNORECASE,
 )
@@ -134,44 +153,56 @@ _INJECTION_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
+_ALLOWED_LANGS = {
+    "en": "English",
+    "tanglish": "Tanglish (Tamil using ONLY English letters a-z, A-Z)",
+    "ta": "Tamil script",
+}
+
 # Whole-word regex fallback KB (prevents accidental substring collisions)
 _FALLBACK_KB = [
+    (
+        r"\b(logo|crop|cropper|zoom|brand|branding|white\s*-?\s*label|custom|poster)\b",
+        "Custom Studio QR Logo is LIVE now for Pro Studio & Studio Plus plans! 🎉\n"
+        "• Upload your PNG/JPG/WebP studio logo directly on the QR card.\n"
+        "• Interactive Circular Cropper: drag, zoom, pick background color (White / Dark Navy / Transparent).\n"
+        "• Re-edit anytime with 'Edit / Crop', reset to the WinLens logo anytime, and download crisp HD 1600×2160 posters.\n"
+        "• Synced across all your devices.\n"
+        "(Full white-label branding beyond QR logo is coming in an upcoming update.)",
+    ),
     (
         r"\b(price|pricing|plan|plans|cost|rate|evlo|evalo|charge|monthly|yearly|pro|plus|package|wedding|marriage)\b",
         "WinLens Studio Plans:\n"
         "• Free Trial: ₹0 (150 AI photos, 200 guest scans)\n"
-        "• Pro Monthly: ₹699/mo (3,000 AI photos, 1,500 scans)\n"
-        "• Pro Yearly: ₹4,999/yr (21,000 AI photos, 10,500 scans)\n"
-        "• Studio Plus Monthly: ₹1,499/mo (6,500 AI photos, 3,200 scans)\n"
-        "• Studio Plus Yearly: ₹11,999/yr (45,000 AI photos, 22,500 scans)\n\n"
+        "• Pro Monthly: ₹699/mo (3,000 AI photos, 1,500 scans, 35 GB)\n"
+        "• Pro Yearly: ₹4,999/yr (21,000 AI photos, 10,500 scans, 35 GB)\n"
+        "• Studio Plus Monthly: ₹1,499/mo (6,500 AI photos, 3,200 scans, 90 GB)\n"
+        "• Studio Plus Yearly: ₹11,999/yr (45,000 AI photos, 22,500 scans, 100 GB)\n\n"
         "Need help picking a plan? Email support@winlens.online.",
     ),
     (
         r"\b(free\s*trial|trial|ilavasam|free\s*plan)\b",
-        "Yes! WinLens offers a Free Trial (₹0) with 150 AI photos and 200 guest scans so you can test the full workflow before upgrading.",
+        "Yes! WinLens offers a Free Trial (₹0) with 150 AI photos and 200 guest scans so you can test the full workflow before upgrading. Custom studio QR logos unlock on Pro & Studio Plus.",
     ),
     (
         r"\b(how|work|works|selfie|qr|guest|scan|eppadi|epdi|app|login)\b",
         "How WinLens Works (3 steps):\n"
         "1. Studio uploads event photos.\n"
-        "2. Share the event QR poster or link at the venue.\n"
-        "3. Guests open the link (no app, no login), take one quick selfie, and instantly download their photos!",
+        "2. Share the built-in HD QR poster (1600×2160) or event link at the venue.\n"
+        "3. Guests open the link (no app, no login), take one quick selfie, and find & download their photos with Fast AI Face Search!",
     ),
     (
         r"\b(quality|original|compress|compression|blur|resolution|hd|4k|download)\b",
-        "100% Original Quality! Guests download the exact same original-quality file the studio uploaded — zero compression loss.",
-    ),
-    (
-        r"\b(logo|brand|branding|white\s*-?\s*label|poster|custom)\b",
-        "Custom studio logo upload for QR posters (Pro) and full white-label branding (Studio Plus) are part of our January 2027 upgrade.",
+        "100% Original Quality! Guests download the exact same original-quality file the studio uploaded — zero compression loss. QR posters also download in crisp HD 1600×2160 PNG.",
     ),
     (
         r"\b(addon|add-on|topup|top-up|extra|pack|boost|credit|credits)\b",
         "Optional Add-On Packs:\n"
         "• +1,000 AI Photos: ₹199\n"
         "• +5,000 AI Photos: ₹849\n"
-        "• +1,000 Guest Scans: ₹199\n\n"
-        "Email support@winlens.online to activate.",
+        "• +1,000 Guest Scans: ₹199\n"
+        "• +25 GB Storage: ₹199/mo\n\n"
+        "Note: Admin bonus credits apply to photo uploads only. Email support@winlens.online to activate.",
     ),
     (
         r"\b(referral|refer|bonus|invite)\b",
@@ -183,11 +214,11 @@ _FALLBACK_KB = [
     ),
     (
         r"\b(hi+|hello+|hey+|vanakkam|namaste)\b",
-        "Vanakkam! Welcome to WinLens Studio. Ask me about plans, free trial, QR selfie search, original photo quality, or support!",
+        "Vanakkam! Welcome to WinLens Studio. Ask me about plans, free trial, built-in QR posters, custom studio logo cropper, original photo quality, or support!",
     ),
     (
         r"\b(refund|cancel|policy)\b",
-        "WinLens includes a Free Trial (150 AI photos) so you can test everything before upgrading. Paid plans are non-refundable once activated.",
+        "WinLens includes a Free Trial (150 AI photos) so you can test everything before upgrading. Paid plans are non-refundable once activated (no cash refunds).",
     ),
 ]
 
@@ -198,7 +229,7 @@ _SAFE_TECH_DECLINE = (
 )
 
 _DEFAULT_FALLBACK = (
-    "I can help with WinLens Studio plans, free trial, QR selfie search, original photo quality, add-on packs, or branding. "
+    "I can help with WinLens Studio plans, free trial, QR selfie search, custom studio QR logo cropper, original photo quality, or add-on packs. "
     "For anything specific about your account, email support@winlens.online."
 )
 
@@ -214,6 +245,10 @@ class ChatTurn(BaseModel):
 class BotChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
     history: Optional[List[ChatTurn]] = Field(default=None)
+    preferred_lang: Optional[str] = Field(
+        default="auto",
+        description="Optional reply language override: 'auto', 'en', 'tanglish', or 'ta'",
+    )
 
 
 class BotChatResponse(BaseModel):
@@ -271,6 +306,14 @@ def _detect_reply_language(text: str) -> str:
     return "English"
 
 
+def _resolve_reply_language(text: str, preferred_lang: Optional[str] = "auto") -> str:
+    """Honor explicit user language selection; fall back to auto-detection."""
+    pref = (preferred_lang or "auto").strip().lower()
+    if pref in _ALLOWED_LANGS:
+        return _ALLOWED_LANGS[pref]
+    return _detect_reply_language(text)
+
+
 def _local_fallback_reply(query: str) -> str:
     text = (query or "").strip()
     for pattern, reply in _FALLBACK_KB:
@@ -297,13 +340,17 @@ def _model_candidates() -> List[str]:
     return candidates
 
 
-def _call_gemini_sync(user_msg: str, history: List[ChatTurn]) -> Optional[str]:
+def _call_gemini_sync(
+    user_msg: str,
+    history: List[ChatTurn],
+    preferred_lang: Optional[str] = "auto",
+) -> Optional[str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         _set_diag("fallback", err="GEMINI_API_KEY not set")
         return None
 
-    target_lang = _detect_reply_language(user_msg)
+    target_lang = _resolve_reply_language(user_msg, preferred_lang)
     contents: List[Dict[str, Any]] = []
     for turn in history[-MAX_HISTORY_TURNS:]:
         role = "model" if turn.role.lower() in ("assistant", "model", "bot") else "user"
@@ -376,6 +423,7 @@ async def bot_health() -> Dict[str, Any]:
         "status": "ok",
         "ai_configured": configured,
         "rate_limit": f"{RATE_LIMIT_MAX_REQUESTS}/{RATE_LIMIT_WINDOW_SECONDS}s",
+        "supported_langs": ["auto", "en", "tanglish", "ta"],
         "diag": diag,
     }
 
@@ -398,7 +446,8 @@ async def bot_chat(body: BotChatRequest, request: Request) -> BotChatResponse:
         return BotChatResponse(reply=_SAFE_TECH_DECLINE, mode="guarded")
 
     history = body.history or []
-    ai_reply = await asyncio.to_thread(_call_gemini_sync, user_msg, history)
+    preferred_lang = (body.preferred_lang or "auto").strip().lower()
+    ai_reply = await asyncio.to_thread(_call_gemini_sync, user_msg, history, preferred_lang)
     if ai_reply:
         safe_reply = _sanitize_output(ai_reply)
         mode = "guarded" if safe_reply == _SAFE_TECH_DECLINE else "ai"
