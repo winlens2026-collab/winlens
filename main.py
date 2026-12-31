@@ -1,3 +1,4 @@
+import html as html_lib
 import os
 import hmac
 import re
@@ -946,6 +947,8 @@ def init_db():
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
         "ALTER TABLE event_photos ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+        "ALTER TABLE events ADD COLUMN expiry_warned_5d BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE studios ADD COLUMN plan_warned_5d BOOLEAN DEFAULT FALSE",
     ]:
         try:
             cursor.execute(stmt)
@@ -1523,6 +1526,46 @@ _cloud_usage_lock = threading.Lock()
 CLOUD_USAGE_CACHE_TTL = 300  # 5 minutes
 
 
+def _compute_studio_r2_usage(studio_id: str) -> dict:
+    """Sum Cloudflare R2 object sizes & counts for all events belonging to a studio."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM events WHERE studio_id = %s", (studio_id,))
+        event_ids = [r[0] for r in cursor.fetchall()]
+    finally:
+        conn.close()
+
+    total_bytes = 0
+    object_count = 0
+    s3 = get_r2_client()
+    paginator = s3.get_paginator("list_objects_v2")
+    for eid in event_ids:
+        prefix = f"events/{eid}/"
+        for page in paginator.paginate(Bucket=R2_BUCKET, Prefix=prefix):
+            for obj in page.get("Contents", []) or []:
+                total_bytes += int(obj.get("Size") or 0)
+                object_count += 1
+
+    used_mb = round(total_bytes / (1024 ** 2), 2)
+    used_gb = round(total_bytes / (1024 ** 3), 3)
+    free_pool_gb = 10.0
+    used_percent = round(min(100.0, (total_bytes / (free_pool_gb * (1024 ** 3))) * 100.0), 2)
+    return {
+        "status": "success",
+        "storage_mode": "r2",
+        "provider": "WinLens Cloud (R2)",
+        "r2_used_bytes": total_bytes,
+        "r2_used_mb": used_mb,
+        "r2_used_gb": used_gb,
+        "r2_photo_count": object_count,
+        "r2_free_limit_gb": free_pool_gb,
+        "storage_used_gb": round(total_bytes / (1024 ** 3), 2),
+        "used_percent": used_percent,
+    }
+
+
+@app.get("/api/studio/storage-usage")
 @app.get("/api/studio/cloudinary-usage")
 def get_cloudinary_usage(auth: dict = Depends(require_studio)):
     studio_id = auth["sub"]
@@ -1531,6 +1574,27 @@ def get_cloudinary_usage(auth: dict = Depends(require_studio)):
         cached = _cloud_usage_cache.get(studio_id)
         if cached and cached[0] > now:
             return cached[1]
+
+    # When STORAGE_MODE is R2, return live Cloudflare R2 usage instead of legacy Cloudinary credits
+    if STORAGE_MODE == "r2" and is_r2_configured():
+        try:
+            payload = _compute_studio_r2_usage(studio_id)
+            with _cloud_usage_lock:
+                _cloud_usage_cache[studio_id] = (now + CLOUD_USAGE_CACHE_TTL, payload)
+            return payload
+        except Exception as e:
+            record_error(exc=e, layer="API", severity="warning", endpoint="/api/studio/storage-usage", method="GET")
+            logger.warning(f"R2 usage fetch failed for {studio_id}: {e}")
+            return {
+                "status": "success",
+                "storage_mode": "r2",
+                "provider": "WinLens Cloud (R2)",
+                "r2_used_bytes": 0,
+                "r2_used_mb": 0,
+                "r2_used_gb": 0,
+                "r2_photo_count": 0,
+                "used_percent": 0,
+            }
 
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2564,7 +2628,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         plan_rank = {"free": 0, "event_149": 1, "pro": 2, "pro_yearly": 3, "plus_monthly": 4, "plus_yearly": 5, "developer": 99}
         if cur_plan == new_db_plan:
             cursor.execute(
-                f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+                f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
                 (new_db_plan, studio_id)
             )
         elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
@@ -2581,7 +2645,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             )
         else:
             cursor.execute(
-                f"UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
+                f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
                 (new_db_plan, studio_id)
             )
         # Referral reward trigger: ONLY on ₹699+ qualifying paid plans (NOT free, NOT ₹149 event pass)
@@ -3827,3 +3891,301 @@ def admin_clear_error_logs(payload: ErrorClearPayload):
 from winlens_password_reset import router as winlens_reset_router, configure_password_reset
 configure_password_reset(get_db_connection, hash_password)
 app.include_router(winlens_reset_router)
+
+# ==========================================
+# 5-DAY EXPIRY REMINDER EMAILS (RESEND API)
+# ==========================================
+EXPIRY_REMINDER_INTERVAL_SECONDS = 6 * 3600  # Check every 6 hours
+_expiry_worker_started = False
+
+
+def _send_winlens_email(to_email: str, subject: str, html: str, text_body: str) -> bool:
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    if not resend_key or not to_email:
+        return False
+    from_full = os.getenv("RESET_FROM_EMAIL", "WinLens Studio <support@winlens.online>").strip()
+    try:
+        r = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {resend_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": from_full,
+                "to": [to_email],
+                "subject": subject,
+                "html": html,
+                "text": text_body,
+            },
+            timeout=10,
+        )
+        return 200 <= r.status_code < 300
+    except Exception as e:
+        logger.warning(f"WinLens reminder email failed to {to_email}: {e}")
+        return False
+
+
+def _build_reminder_html(studio_name: str, heading: str, body_line: str, cta_label: str = "Open Dashboard & Upgrade") -> str:
+    safe_studio = html_lib.escape(studio_name or "Studio Owner")
+    safe_heading = html_lib.escape(heading)
+    safe_body = html_lib.escape(body_line)
+    return (
+        '<div style="font-family:Inter,Arial,sans-serif;background:#f8fafc;padding:24px;">'
+        '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">'
+        '<div style="background:#0f172a;padding:18px 22px;color:#e5c158;font-weight:800;font-size:16px;">WinLens Studio</div>'
+        '<div style="padding:22px;color:#1e293b;line-height:1.55;">'
+        f'<h2 style="margin:0 0 10px;font-size:18px;color:#0f172a;">{safe_heading}</h2>'
+        f'<p style="margin:0 0 12px;font-size:14px;">Hi {safe_studio},</p>'
+        f'<p style="margin:0 0 18px;font-size:14px;color:#334155;">{safe_body}</p>'
+        f'<a href="https://winlens.online/" style="display:inline-block;background:#c9963b;color:#0f172a;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:8px;font-size:13px;">{html_lib.escape(cta_label)} →</a>'
+        '<p style="margin:18px 0 0;font-size:12px;color:#64748b;">Need help? Reply to support@winlens.online · WinLens Studio</p>'
+        '</div></div></div>'
+    )
+
+
+def run_expiry_reminder_sweep() -> dict:
+    """Send one-time 5-day reminder emails for expiring events & paid plans."""
+    if not os.getenv("RESEND_API_KEY", "").strip():
+        return {"skipped": "no_resend_key"}
+    events_sent = 0
+    plans_sent = 0
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        # 1) Expiring events (Free 14d / Starter Event Pass 30d) within 5 days
+        cursor.execute(
+            """
+            SELECT e.id, e.name, s.name, s.email, COALESCE(s.plan_type, 'free'),
+                   GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
+                       (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day')
+                       - CURRENT_TIMESTAMP
+                   )) / 86400.0))::int AS days_left
+            FROM events e
+            JOIN studios s ON s.id = e.studio_id
+            WHERE COALESCE(s.plan_type, 'free') IN ('free', 'event_149')
+              AND COALESCE(e.expiry_warned_5d, FALSE) = FALSE
+              AND e.created_at IS NOT NULL
+              AND (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day') > CURRENT_TIMESTAMP
+              AND (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day') <= CURRENT_TIMESTAMP + INTERVAL '5 days'
+            LIMIT 50
+            """
+        )
+        for eid, ename, sname, semail, splan, days_left in cursor.fetchall():
+            if not semail:
+                continue
+            subject = f"Action needed: '{ename}' photos expire in {days_left} day{'s' if days_left != 1 else ''}"
+            body = (
+                f"Your event gallery '{ename}' on WinLens Studio will expire in {days_left} day{'s' if days_left != 1 else ''}. "
+                "Please download your photos or upgrade your plan to keep the gallery and QR link active without interruption."
+            )
+            html_body = _build_reminder_html(sname, f"Event expiring in {days_left} days", body, "Open Event & Upgrade")
+            if _send_winlens_email(semail, subject, html_body, body):
+                cursor.execute("UPDATE events SET expiry_warned_5d = TRUE WHERE id = %s", (eid,))
+                conn.commit()
+                events_sent += 1
+
+        # 2) Expiring paid studio plans within 5 days
+        cursor.execute(
+            """
+            SELECT id, name, email, plan_type,
+                   GREATEST(1, CEIL(EXTRACT(EPOCH FROM (plan_expiry - CURRENT_TIMESTAMP)) / 86400.0))::int AS days_left
+            FROM studios
+            WHERE plan_type IN ('event_149', 'pro', 'pro_yearly', 'plus_monthly', 'plus_yearly')
+              AND plan_expiry IS NOT NULL
+              AND COALESCE(plan_warned_5d, FALSE) = FALSE
+              AND plan_expiry > CURRENT_TIMESTAMP
+              AND plan_expiry <= CURRENT_TIMESTAMP + INTERVAL '5 days'
+            LIMIT 50
+            """
+        )
+        for sid, sname, semail, ptype, days_left in cursor.fetchall():
+            if not semail:
+                continue
+            subject = f"Reminder: Your WinLens Studio plan expires in {days_left} day{'s' if days_left != 1 else ''}"
+            body = (
+                f"Your WinLens Studio ({ptype}) plan is expiring in {days_left} day{'s' if days_left != 1 else ''}. "
+                "Renew from your dashboard to keep your galleries live, avoid photo expiry, and preserve your Pro QR branding."
+            )
+            html_body = _build_reminder_html(sname, f"Your plan expires in {days_left} days", body, "Renew Plan Now")
+            if _send_winlens_email(semail, subject, html_body, body):
+                cursor.execute("UPDATE studios SET plan_warned_5d = TRUE WHERE id = %s", (sid,))
+                conn.commit()
+                plans_sent += 1
+    except Exception as e:
+        conn.rollback()
+        logger.warning(f"Expiry reminder sweep error: {e}")
+    finally:
+        conn.close()
+    return {"events_sent": events_sent, "plans_sent": plans_sent}
+
+
+def _expiry_reminder_loop():
+    time.sleep(60)
+    while True:
+        try:
+            res = run_expiry_reminder_sweep()
+            if res.get("events_sent") or res.get("plans_sent"):
+                logger.info(f"Expiry reminder sweep sent: {res}")
+        except Exception as e:
+            logger.warning(f"Expiry reminder loop error: {e}")
+        time.sleep(EXPIRY_REMINDER_INTERVAL_SECONDS)
+
+
+def _start_expiry_reminder_worker():
+    global _expiry_worker_started
+    if _expiry_worker_started:
+        return
+    _expiry_worker_started = True
+    t = threading.Thread(target=_expiry_reminder_loop, daemon=True, name="expiry-reminder")
+    t.start()
+
+
+_start_expiry_reminder_worker()
+
+
+# ==========================================
+# ADMIN: REFERRALS TRACKER & PER-STUDIO PROFIT
+# ==========================================
+@app.get("/api/admin/referrals", dependencies=[Depends(verify_admin_key)])
+def admin_get_referrals():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT s.id, s.name, s.email, COALESCE(s.plan_type, 'free'),
+                   COALESCE(s.referral_rewarded, FALSE),
+                   s.referred_by,
+                   r.name AS referrer_name,
+                   r.referral_code AS referrer_code,
+                   TO_CHAR(s.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI')
+            FROM studios s
+            LEFT JOIN studios r ON r.id = s.referred_by
+            WHERE s.referred_by IS NOT NULL AND s.referred_by != ''
+            ORDER BY s.created_at DESC NULLS LAST
+            """
+        )
+        rows = cursor.fetchall()
+        referrals = []
+        rewarded = 0
+        for r in rows:
+            is_rew = bool(r[4])
+            if is_rew:
+                rewarded += 1
+            referrals.append({
+                "new_studio_id": r[0],
+                "new_studio_name": r[1],
+                "new_studio_email": r[2],
+                "plan_type": r[3],
+                "referral_rewarded": is_rew,
+                "referrer_id": r[5],
+                "referrer_name": r[6] or "Unknown Studio",
+                "referrer_code": r[7] or "—",
+                "registered_at": r[8] or "—",
+            })
+        total = len(referrals)
+        pending = max(0, total - rewarded)
+        conv = round((rewarded / total * 100.0), 1) if total > 0 else 0.0
+        bonus_photos = rewarded * 800  # +300 referrer + +500 new subscriber
+        est_bonus_cost = rewarded * 85  # ~₹32 + ~₹53 AWS Rekognition est.
+        return {
+            "status": "success",
+            "summary": {
+                "total_referrals": total,
+                "rewarded_count": rewarded,
+                "pending_count": pending,
+                "conversion_pct": conv,
+                "bonus_photos_granted": bonus_photos,
+                "est_bonus_cost_inr": est_bonus_cost,
+            },
+            "referrals": referrals,
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/studio-profit", dependencies=[Depends(verify_admin_key)])
+def admin_get_studio_profit():
+    """Unit-economics breakdown per studio based on real paid Razorpay orders & photo usage."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT s.id, s.name, s.email, COALESCE(s.plan_type, 'free'),
+                   COALESCE(s.photos_uploaded, 0),
+                   COALESCE(s.bonus_photo_credits, 0),
+                   COALESCE(s.referral_rewarded, FALSE),
+                   COALESCE(s.referral_count, 0),
+                   COALESCE(pay.paid_paise, 0),
+                   COALESCE(pay.order_count, 0)
+            FROM studios s
+            LEFT JOIN (
+                SELECT studio_id, SUM(amount) AS paid_paise, COUNT(*) AS order_count
+                FROM payment_orders
+                WHERE status = 'paid'
+                GROUP BY studio_id
+            ) pay ON pay.studio_id = s.id
+            ORDER BY COALESCE(pay.paid_paise, 0) DESC, COALESCE(s.photos_uploaded, 0) DESC
+            """
+        )
+        rows = cursor.fetchall()
+        studios = []
+        total_paid = 0.0
+        total_cost = 0.0
+        for r in rows:
+            sid, sname, semail, plan, photos, bonus_credits, ref_rew, ref_cnt, paid_paise, order_cnt = r
+            paid_inr = round(float(paid_paise or 0) / 100.0, 2)
+            # Estimated unit cost in India (ap-south-1 @ ~₹85/USD):
+            # - Rekognition IndexFaces + ~0.5 guest scan buffer: ~₹0.15 per photo
+            # - Razorpay PG fee + GST: ~2.36% on paid orders
+            # - Referral bonus unlock cost (only once rewarded on ₹699+): ~₹85
+            ai_cost = round(float(photos) * 0.15, 2)
+            pg_cost = round(paid_inr * 0.0236, 2) if paid_inr > 0 else 0.0
+            ref_cost = 85.0 if ref_rew else 0.0
+            est_cost = round(ai_cost + pg_cost + ref_cost, 2)
+            net_profit = round(paid_inr - est_cost, 2)
+            margin_pct = round((net_profit / paid_inr * 100.0), 1) if paid_inr > 0 else None
+
+            total_paid += paid_inr
+            total_cost += est_cost
+            studios.append({
+                "studio_id": sid,
+                "studio_name": sname,
+                "email": semail,
+                "plan_type": plan,
+                "paid_inr": round(paid_inr, 2),
+                "order_count": int(order_cnt or 0),
+                "photos_uploaded": int(photos or 0),
+                "bonus_photo_credits": int(bonus_credits or 0),
+                "referral_rewarded": bool(ref_rew),
+                "referral_count": int(ref_cnt or 0),
+                "ai_cost_inr": ai_cost,
+                "pg_cost_inr": pg_cost,
+                "ref_cost_inr": ref_cost,
+                "est_cost_inr": est_cost,
+                "net_profit_inr": net_profit,
+                "margin_pct": margin_pct,
+            })
+        total_paid = round(total_paid, 2)
+        total_cost = round(total_cost, 2)
+        total_profit = round(total_paid - total_cost, 2)
+        overall_margin = round((total_profit / total_paid * 100.0), 1) if total_paid > 0 else 0.0
+        return {
+            "status": "success",
+            "assumptions": {
+                "ai_per_photo_inr": 0.15,
+                "razorpay_fee_pct": 2.36,
+                "referral_bonus_inr": 85,
+            },
+            "summary": {
+                "total_paid_inr": total_paid,
+                "total_est_cost_inr": total_cost,
+                "total_net_profit_inr": total_profit,
+                "overall_margin_pct": overall_margin,
+            },
+            "studios": studios,
+        }
+    finally:
+        conn.close()
