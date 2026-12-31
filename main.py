@@ -905,6 +905,17 @@ def init_db():
         )
     ''')
     cursor.execute('''
+        CREATE TABLE IF NOT EXISTS studio_feedback (
+            id SERIAL PRIMARY KEY,
+            studio_id TEXT NOT NULL,
+            studio_name TEXT,
+            studio_email TEXT,
+            rating INTEGER NOT NULL,
+            message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute('''
         CREATE TABLE IF NOT EXISTS daily_email_quota (
             day_ist TEXT NOT NULL,
             category TEXT NOT NULL,
@@ -4426,5 +4437,69 @@ def admin_get_studio_profit():
             },
             "studios": studios,
         }
+    finally:
+        conn.close()
+
+
+# ==========================================
+# STUDIO FEEDBACK & REVIEWS
+# ==========================================
+@app.post("/api/studio/feedback")
+def submit_studio_feedback(
+    rating: int = Form(...),
+    message: str = Form(default=""),
+    auth: dict = Depends(require_studio),
+):
+    studio_id = auth["sub"]
+    rate_limiter.check("studio_feedback", studio_id, limit=5, window_seconds=3600)
+    if rating < 1 or rating > 5:
+        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5 stars.")
+    clean_msg = (message or "").strip()[:1000]
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT name, email FROM studios WHERE id = %s", (studio_id,))
+        row = cur.fetchone()
+        sname = row[0] if row else "Studio"
+        semail = row[1] if row else ""
+        cur.execute(
+            "INSERT INTO studio_feedback (studio_id, studio_name, studio_email, rating, message) VALUES (%s, %s, %s, %s, %s)",
+            (studio_id, sname, semail, int(rating), clean_msg),
+        )
+        conn.commit()
+        return {"status": "success", "message": "Thank you for your feedback!"}
+    finally:
+        conn.close()
+
+
+@app.get("/api/admin/feedback", dependencies=[Depends(verify_admin_key)])
+def admin_get_feedback():
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT id, studio_name, studio_email, rating, COALESCE(message, ''),
+                   TO_CHAR(created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI')
+            FROM studio_feedback
+            ORDER BY created_at DESC
+            LIMIT 100
+            """
+        )
+        rows = cur.fetchall()
+        items = [
+            {
+                "id": r[0],
+                "studio_name": r[1] or "Studio",
+                "studio_email": r[2] or "",
+                "rating": int(r[3] or 0),
+                "message": r[4] or "",
+                "created_at": r[5] or "",
+            }
+            for r in rows
+        ]
+        total = len(items)
+        avg = round(sum(i["rating"] for i in items) / total, 1) if total > 0 else 0.0
+        return {"status": "success", "summary": {"total_count": total, "avg_rating": avg}, "feedback": items}
     finally:
         conn.close()
