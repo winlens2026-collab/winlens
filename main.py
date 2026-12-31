@@ -1403,6 +1403,14 @@ def send_signup_otp(
     sent = _send_winlens_email(clean_email, subject, html_body, text_body)
     if not sent:
         _refund_daily_email("signup_otp")
+        try:
+            _dc = get_db_connection()
+            _dcur = _dc.cursor()
+            _dcur.execute("DELETE FROM signup_otps WHERE canonical_email = %s", (canonical_email,))
+            _dc.commit()
+            _dc.close()
+        except Exception:
+            pass
         raise HTTPException(
             status_code=503,
             detail="Could not send verification email right now. Please use Continue with Google or try again shortly."
@@ -4094,7 +4102,7 @@ def _send_winlens_email(to_email: str, subject: str, html: str, text_body: str) 
         return False
     from_full = os.getenv("RESET_FROM_EMAIL", "WinLens Studio <support@winlens.online>").strip()
     try:
-        r = requests.post(
+        r = http_requests.post(
             "https://api.resend.com/emails",
             headers={
                 "Authorization": f"Bearer {resend_key}",
@@ -4109,7 +4117,10 @@ def _send_winlens_email(to_email: str, subject: str, html: str, text_body: str) 
             },
             timeout=10,
         )
-        return 200 <= r.status_code < 300
+        if 200 <= r.status_code < 300:
+            return True
+        logger.warning(f"WinLens Resend email HTTP {r.status_code}: {r.text[:200]}")
+        return False
     except Exception as e:
         logger.warning(f"WinLens reminder email failed to {to_email}: {e}")
         return False
