@@ -85,7 +85,8 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
   • Free Trial plan uses the default WinLens QR logo (upgrading unlocks custom logo upload).
   • Full white-label branding (beyond QR logo) remains an upcoming feature.
 - Plans (2027 lineup):
-  • Free Trial (₹0): 100 AI photos (Free) or 500 AI photos (₹149 Event Pass), 200 guest scans — test everything before upgrading.
+  • Free Plan (₹0): 100 AI photos, 1 active event, 14 days validity (WinLens Free QR badge).
+  • Single Event Pass (₹149 one-time): 500 AI photos, 1 event only, 30 days validity, 250 guest scans, clean QR poster.
   • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB storage (hosted cloud rollout in Jan 2027).
   • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 35 GB storage.
   • Studio Plus Monthly (₹1,499/mo): 6,500 AI photos, 3,200 guest scans, 90 GB storage.
@@ -96,8 +97,8 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
   • +1,000 Guest Scans: ₹199
   • +25 GB Extra Storage: ₹199/mo (rolling out with hosted storage in Jan 2027)
 - Bonus Credits: Bonus AI photo credits granted by WinLens apply to photo uploads only (not guest selfie scans).
-- Referral Reward: When a referred studio completes their first paid plan activation (not free trial signup), both studios earn bonus AI photo credits (+500 AI each on Monthly plans, +1,000 AI each on Yearly plans).
-- Refunds: WinLens offers a Free Trial (500 AI photos) so studios can test everything before upgrading. Paid subscriptions are non-refundable once activated (no cash refunds).
+- Referral Reward: When a referred studio completes their first paid plan activation (not free trial signup), only on ₹699+ subscriptions (Pro / Studio Plus), the referrer studio gets +300 bonus photos and the new subscriber gets +500 bonus photos. (Free & ₹149 Event Pass do not trigger referral rewards.)
+- Refunds: WinLens offers a Free Plan (100 AI photos · 1 event · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so studios can test everything before upgrading. Paid subscriptions are non-refundable once activated (no cash refunds).
 - Password / Login Recovery: On the Studio Login page, click 'Forgot password?' and enter your registered studio email. WinLens will automatically email a one-time password reset link (valid for 15 minutes) to set a new password. If you forgot your registered email address itself, email support@winlens.online with your studio details. If a client forgets an event gallery password, the studio owner/photographer can reset the client password directly from their studio dashboard.
 - Studio Dashboard (what exists today): Studio owners can create/rename/delete events, upload event photos, generate built-in QR codes & HD 1600×2160 QR posters, upload/crop/reset custom studio QR logos (Pro & Studio Plus), view client favorites/shortlists, reset client gallery passwords, and check Photo Quota (photos used) & Cloud Storage usage. Do NOT claim the Studio Dashboard tracks individual guest scan counts or download counts.
 - Privacy & Contact: Guests don't need an app or account. For account-specific help, payments, bugs, or custom studio demos, direct users to support@winlens.online or https://winlens.online.
@@ -173,7 +174,8 @@ _FALLBACK_KB = [
     (
         r"\b(price|pricing|plan|plans|cost|rate|evlo|evalo|charge|monthly|yearly|pro|plus|package|wedding|marriage)\b",
         "WinLens Studio Plans:\n"
-        "• Free Trial: ₹0 (500 AI photos, 200 guest scans)\n"
+        "• Free Plan: ₹0 (100 AI photos · 1 event · 14 days)\n"
+        "• Single Event Pass: ₹149 one-time (500 AI photos · 1 event · 30 days)\n"
         "• Pro Monthly: ₹699/mo (3,000 AI photos, 1,500 scans, 35 GB)\n"
         "• Pro Yearly: ₹4,999/yr (21,000 AI photos, 10,500 scans, 35 GB)\n"
         "• Studio Plus Monthly: ₹1,499/mo (6,500 AI photos, 3,200 scans, 90 GB)\n"
@@ -182,7 +184,7 @@ _FALLBACK_KB = [
     ),
     (
         r"\b(free\s*trial|trial|ilavasam|free\s*plan)\b",
-        "Yes! WinLens offers a Free Trial (₹0) with 500 AI photos and 200 guest scans so you can test the full workflow before upgrading. Custom studio QR logos unlock on Pro & Studio Plus.",
+        "Yes! WinLens offers a Free Plan (₹0 · 100 AI photos · 1 event · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test the full workflow before upgrading. Custom studio QR logos unlock on Pro & Studio Plus.",
     ),
     (
         r"\b(how|work|works|selfie|qr|guest|scan|eppadi|epdi|app|login)\b",
@@ -206,7 +208,7 @@ _FALLBACK_KB = [
     ),
     (
         r"\b(referral|refer|bonus|invite)\b",
-        "When a referred studio activates their first paid plan (not free trial signup), both studios receive bonus AI credits: +500 AI each on Monthly, or +1,000 AI each on Yearly.",
+        "When a referred studio subscribes to a ₹699+ plan (Pro / Studio Plus), the referrer studio earns +300 bonus photos and the new subscriber earns +500 bonus photos! (Free & ₹149 Event Pass do not count.)",
     ),
     (
         r"\b(contact|support|help|email|mail|owner|aswin)\b",
@@ -218,7 +220,7 @@ _FALLBACK_KB = [
     ),
     (
         r"\b(refund|cancel|policy)\b",
-        "WinLens includes a Free Trial (500 AI photos) so you can test everything before upgrading. Paid plans are non-refundable once activated (no cash refunds).",
+        "WinLens includes a Free Plan (100 AI photos · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test everything before upgrading. Paid plans are non-refundable once activated (no cash refunds).",
     ),
 ]
 
