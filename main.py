@@ -2735,6 +2735,8 @@ def create_payment_order(
     studio_id = auth["sub"]
     PLAN_AMOUNTS = {
         "event_149": 14900,
+        "addon_199": 19900,
+        "addon_849": 84900,
         "monthly": 69900,
         "pro": 69900,
         "yearly": 499900,
@@ -2751,6 +2753,8 @@ def create_payment_order(
         raise HTTPException(status_code=400, detail="Invalid plan_type")
     TARGET_DB_PLAN = {
         "event_149": "event_149",
+        "addon_199": "addon_199",
+        "addon_849": "addon_849",
         "monthly": "pro",
         "yearly": "pro_yearly",
         "pro_yearly": "pro_yearly",
@@ -2818,6 +2822,19 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             "UPDATE payment_orders SET status = 'paid', payment_id = %s WHERE order_id = %s AND status != 'paid'",
             (payment_id, order_id)
         )
+        ADDON_CREDITS = {
+            "addon_199": 1000,
+            "addon_849": 5000,
+        }
+        if db_plan_duration in ADDON_CREDITS:
+            add_cnt = ADDON_CREDITS[db_plan_duration]
+            cursor.execute(
+                "UPDATE studios SET bonus_photo_credits = COALESCE(bonus_photo_credits, 0) + %s WHERE id = %s",
+                (add_cnt, studio_id)
+            )
+            conn.commit()
+            return db_plan_duration
+
         REDEEM_MAP = {
             "event_149": ("event_149", "30 days"),
             "monthly": ("pro", "1 month"),
