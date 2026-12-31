@@ -832,6 +832,7 @@ def init_db():
         "ALTER TABLE studios ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         "ALTER TABLE studios ADD COLUMN plan_expiry TIMESTAMP",
         "ALTER TABLE studios ADD COLUMN bonus_photo_credits INTEGER DEFAULT 0",
+        "ALTER TABLE studios ADD COLUMN custom_qr_logo TEXT",
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
@@ -1081,7 +1082,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE LOWER(email)=%s",
+        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE LOWER(email)=%s",
         (email,)
     )
     studio = cursor.fetchone()
@@ -1089,7 +1090,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits = studio
+    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo = studio
     is_valid, needs_rehash = verify_password(password, stored_pw)
     if not is_valid:
         conn.close()
@@ -1113,6 +1114,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
         "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(c_name and a_key and a_secret),
+        "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
     }
 
 
@@ -1155,13 +1157,13 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE LOWER(email)=%s",
+            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE LOWER(email)=%s",
             (email,)
         )
         studio = cursor.fetchone()
         is_new = False
         if studio:
-            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits = studio
+            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo = studio
             active_plan = check_and_sync_plan(cursor, conn, studio_id)
             cloudinary_connected = bool(c_name and a_key and a_secret)
         else:
@@ -1177,6 +1179,7 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             active_plan = "free"
             photos_uploaded = 0
             bonus_credits = 0
+            custom_qr_logo = ""
             expiry_str = None
             cloudinary_connected = False
 
@@ -1192,6 +1195,7 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
             "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
             "cloudinary_connected": cloudinary_connected,
+            "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
         }
     finally:
         conn.close()
@@ -1305,7 +1309,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
-        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0) FROM studios WHERE id = %s",
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE id = %s",
         (studio_id,)
     )
     row = cursor.fetchone()
@@ -1321,6 +1325,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "free_limit": FREE_PHOTO_LIMIT + (row[6] or 0),
         "plan_expiry": row[2] if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
+        "custom_qr_logo": (row[7] or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
     }
 
 
@@ -1341,6 +1346,66 @@ def update_studio_name(
     finally:
         conn.close()
     return {"status": "success", "studio_name": clean_name}
+
+
+PAID_QR_LOGO_PLANS = ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer")
+MAX_QR_LOGO_DATA_LEN = 160_000  # ~115 KB decoded image max
+
+
+def _validate_qr_logo_data_url(logo_data: str) -> str:
+    raw = (logo_data or "").strip()
+    if not raw or len(raw) > MAX_QR_LOGO_DATA_LEN:
+        raise HTTPException(status_code=400, detail="Logo must be under 115 KB (PNG, JPG, or WebP).")
+    m = re.match(r"^data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$", raw)
+    if not m:
+        raise HTTPException(status_code=400, detail="Only PNG, JPG, or WebP images are supported (no SVG).")
+    fmt, b64_part = m.group(1), re.sub(r"\s+", "", m.group(2))
+    try:
+        img_bytes = base64.b64decode(b64_part, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data.")
+    if len(img_bytes) < 16 or len(img_bytes) > 120_000:
+        raise HTTPException(status_code=400, detail="Logo file size is invalid.")
+    # Verify real image magic bytes (blocks spoofed HTML/SVG/JS)
+    is_png = img_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpg = img_bytes.startswith(b"\xff\xd8\xff")
+    is_webp = img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP"
+    if (fmt == "png" and not is_png) or (fmt == "jpeg" and not is_jpg) or (fmt == "webp" and not is_webp):
+        raise HTTPException(status_code=400, detail="Image content does not match its file format.")
+    return f"data:image/{fmt};base64,{b64_part}"
+
+
+@app.post("/api/studio/qr-logo")
+def upload_studio_qr_logo(
+    logo_data: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    studio_id = auth["sub"]
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        active_plan = check_and_sync_plan(cursor, conn, studio_id)
+        if active_plan not in PAID_QR_LOGO_PLANS:
+            raise HTTPException(status_code=403, detail="Custom QR logo is available on Pro & Studio Plus plans.")
+        clean_logo = _validate_qr_logo_data_url(logo_data)
+        cursor.execute("UPDATE studios SET custom_qr_logo = %s WHERE id = %s", (clean_logo, studio_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success", "custom_qr_logo": clean_logo}
+
+
+@app.delete("/api/studio/qr-logo")
+def delete_studio_qr_logo(auth: dict = Depends(require_studio)):
+    studio_id = auth["sub"]
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("UPDATE studios SET custom_qr_logo = NULL WHERE id = %s", (studio_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"status": "success", "custom_qr_logo": ""}
 
 
 @app.post("/api/studio/change-password")
