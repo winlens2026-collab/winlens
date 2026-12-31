@@ -85,7 +85,7 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
   • Free Trial plan uses the default WinLens QR logo (upgrading unlocks custom logo upload).
   • Full white-label branding (beyond QR logo) remains an upcoming feature.
 - Plans (2027 lineup):
-  • Free Trial (₹0): 500 AI photos, 200 guest scans — test everything before upgrading.
+  • Free Trial (₹0): 100 AI photos (Free) or 500 AI photos (₹149 Event Pass), 200 guest scans — test everything before upgrading.
   • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB storage (hosted cloud rollout in Jan 2027).
   • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 35 GB storage.
   • Studio Plus Monthly (₹1,499/mo): 6,500 AI photos, 3,200 guest scans, 90 GB storage.
