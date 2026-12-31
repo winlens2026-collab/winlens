@@ -2778,7 +2778,13 @@ def create_payment_order(
     try:
         chk_cur = chk_conn.cursor()
         active_plan = check_and_sync_plan(chk_cur, chk_conn, studio_id)
-        if PLAN_RANK.get(active_plan, 0) > PLAN_RANK.get(target_db_plan, 0):
+        if clean_plan in ("addon_199", "addon_849"):
+            if active_plan not in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Photo Boosters are available for active Pro (₹699+) and Studio Plus plans only. Please upgrade to Pro first!"
+                )
+        elif PLAN_RANK.get(active_plan, 0) > PLAN_RANK.get(target_db_plan, 0):
             raise HTTPException(
                 status_code=400,
                 detail="You already have an active higher plan. Please contact support@winlens.online to change your plan."
