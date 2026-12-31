@@ -834,6 +834,7 @@ def init_db():
         "ALTER TABLE studios ADD COLUMN bonus_photo_credits INTEGER DEFAULT 0",
         "ALTER TABLE studios ADD COLUMN custom_qr_logo TEXT",
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
+        "ALTER TABLE events ADD COLUMN event_date TEXT",
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
         "ALTER TABLE event_photos ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
@@ -943,11 +944,118 @@ def rekognition_create_collection(event_id: str) -> str:
     raise HTTPException(status_code=500, detail="Collection create failed after retries")
 
 
+# ==========================================
+# CLOUDFLARE R2 DUAL-MODE STORAGE HELPERS
+# ==========================================
+STORAGE_MODE = os.environ.get("STORAGE_MODE", "cloudinary").strip().lower()
+R2_ENDPOINT_URL = os.environ.get("R2_ENDPOINT_URL", "").strip()
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+R2_BUCKET = os.environ.get("R2_BUCKET", "winlens-photos").strip()
+R2_PUBLIC_BASE_URL = os.environ.get("R2_PUBLIC_BASE_URL", "").strip().rstrip("/")
+_r2_client_instance = None
+
+ALLOWED_R2_IMAGE_TYPES = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/heic": "heic",
+    "image/heif": "heif",
+}
+
+
+def is_r2_configured() -> bool:
+    return bool(
+        R2_ENDPOINT_URL
+        and R2_ACCESS_KEY_ID
+        and R2_SECRET_ACCESS_KEY
+        and R2_BUCKET
+        and R2_PUBLIC_BASE_URL
+    )
+
+
+def get_r2_client():
+    global _r2_client_instance
+    if _r2_client_instance is None:
+        if not is_r2_configured():
+            raise RuntimeError("Cloudflare R2 is not configured")
+        _r2_client_instance = boto3.client(
+            "s3",
+            endpoint_url=R2_ENDPOINT_URL,
+            aws_access_key_id=R2_ACCESS_KEY_ID,
+            aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+    return _r2_client_instance
+
+
+def extract_r2_key_from_url(photo_url: str):
+    if not R2_PUBLIC_BASE_URL or not photo_url:
+        return None
+    base = R2_PUBLIC_BASE_URL.rstrip("/") + "/"
+    if photo_url.startswith(base):
+        return photo_url[len(base):]
+    return None
+
+
+def is_valid_event_r2_url(photo_url: str, event_id: str) -> bool:
+    try:
+        if not R2_PUBLIC_BASE_URL or not photo_url or not event_id:
+            return False
+        if re.search(r'[\s"\'<>`\\]', photo_url):
+            return False
+        parsed = urlparse(photo_url)
+        base_parsed = urlparse(R2_PUBLIC_BASE_URL)
+        if parsed.scheme != "https" or parsed.hostname != base_parsed.hostname:
+            return False
+        base_path = base_parsed.path.rstrip("/")
+        expected_prefix = f"{base_path}/events/{event_id}/"
+        if not parsed.path.startswith(expected_prefix):
+            return False
+        if ".." in parsed.path:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def r2_delete_object_by_url(photo_url: str) -> bool:
+    key = extract_r2_key_from_url(photo_url)
+    if not key or not is_r2_configured():
+        return False
+    get_r2_client().delete_object(Bucket=R2_BUCKET, Key=key)
+    return True
+
+
+def r2_delete_event_prefix(event_id: str) -> int:
+    if not is_r2_configured() or not event_id:
+        return 0
+    s3 = get_r2_client()
+    prefix = f"events/{event_id}/"
+    deleted = 0
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=R2_BUCKET, Prefix=prefix):
+        items = page.get("Contents", [])
+        if not items:
+            continue
+        objs = [{"Key": obj["Key"]} for obj in items]
+        s3.delete_objects(Bucket=R2_BUCKET, Delete={"Objects": objs, "Quiet": True})
+        deleted += len(objs)
+    return deleted
+
+
 def rekognition_index_faces_from_url(collection_id: str, image_url: str) -> list:
     img_data = None
     try:
+        r2_key = extract_r2_key_from_url(image_url)
+        if r2_key and is_r2_configured():
+            try:
+                img_data = get_r2_client().get_object(Bucket=R2_BUCKET, Key=r2_key)["Body"].read()
+            except Exception as r2_err:
+                print(f"R2 direct read fallback for indexing: {r2_err}")
         # Fetch lightweight 1600px JPEG for AWS Rekognition (original full-res stays untouched in Cloudinary/DB)
-        if "res.cloudinary.com/" in image_url and "/upload/" in image_url:
+        if img_data is None and "res.cloudinary.com/" in image_url and "/upload/" in image_url:
             ai_url = image_url.replace("/upload/", "/upload/w_1600,q_85,f_jpg/", 1)
             r_ai = http_requests.get(ai_url, timeout=15, allow_redirects=False)
             if r_ai.status_code == 200 and r_ai.content:
@@ -1447,7 +1555,8 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
         """
         SELECT e.id, e.name, e.client_email,
                (SELECT COUNT(*) FROM event_photos ep WHERE ep.event_id = e.id) AS photo_count,
-               (SELECT COUNT(*) FROM photo_favorites pf WHERE pf.event_id = e.id) AS fav_count
+               (SELECT COUNT(*) FROM photo_favorites pf WHERE pf.event_id = e.id) AS fav_count,
+               COALESCE(e.event_date, '') AS event_date
         FROM events e WHERE e.studio_id=%s
         ORDER BY e.id DESC
         """,
@@ -1464,6 +1573,7 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
                 "client_email": e[2],
                 "photo_count": e[3] or 0,
                 "fav_count": e[4] or 0,
+                "event_date": e[5] or "",
             }
             for e in events
         ]
@@ -1476,10 +1586,14 @@ def create_event(
     event_name: str = Form(...),
     client_email: str = Form(...),
     client_password: str = Form(...),
+    event_date: str = Form(default=""),
     auth: dict = Depends(require_studio)
 ):
     if auth["sub"] != studio_id:
         raise HTTPException(status_code=403, detail="Unauthorized studio access")
+    clean_date = (event_date or "").strip()
+    if clean_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_date):
+        raise HTTPException(status_code=400, detail="Invalid event date format (use YYYY-MM-DD)")
     event_id = f"event_{uuid.uuid4().hex[:16]}"
     cloudinary_prefix = f"todostudio_events/{event_id}"
     hashed_client_pw = hash_password(client_password)
@@ -1489,11 +1603,11 @@ def create_event(
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "INSERT INTO events (id, studio_id, name, client_email, client_password, cloudinary_prefix, collection_id) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            (event_id, studio_id, event_name.strip(), client_email.strip().lower(), hashed_client_pw, cloudinary_prefix, collection_id)
+            "INSERT INTO events (id, studio_id, name, client_email, client_password, cloudinary_prefix, collection_id, event_date) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (event_id, studio_id, event_name.strip(), client_email.strip().lower(), hashed_client_pw, cloudinary_prefix, collection_id, clean_date or None)
         )
         conn.commit()
-        return {"status": "success", "event_id": event_id}
+        return {"status": "success", "event_id": event_id, "event_date": clean_date}
     except IntegrityError:
         conn.rollback()
         raise HTTPException(status_code=400, detail="Client email already used")
@@ -1505,6 +1619,7 @@ def create_event(
 def rename_event(
     event_id: str = Form(...),
     event_name: str = Form(...),
+    event_date: Optional[str] = Form(default=None),
     auth: dict = Depends(require_studio)
 ):
     conn = get_db_connection()
@@ -1517,10 +1632,20 @@ def rename_event(
     if row[0] != auth["sub"]:
         conn.close()
         raise HTTPException(status_code=403, detail="Unauthorized")
-    cursor.execute("UPDATE events SET name = %s WHERE id = %s", (event_name.strip(), event_id))
+    if event_date is not None:
+        clean_date = event_date.strip()
+        if clean_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_date):
+            conn.close()
+            raise HTTPException(status_code=400, detail="Invalid event date format (use YYYY-MM-DD)")
+        cursor.execute(
+            "UPDATE events SET name = %s, event_date = %s WHERE id = %s",
+            (event_name.strip(), clean_date or None, event_id),
+        )
+    else:
+        cursor.execute("UPDATE events SET name = %s WHERE id = %s", (event_name.strip(), event_id))
     conn.commit()
     conn.close()
-    return {"status": "success", "event_name": event_name.strip()}
+    return {"status": "success", "event_name": event_name.strip(), "event_date": (event_date or "").strip() if event_date is not None else None}
 
 
 @app.post("/api/studio/reset-client-password")
@@ -1633,6 +1758,79 @@ def is_valid_event_cloudinary_url(photo_url: str, cloud_name: str, prefix: str) 
         return False
 
 
+@app.post("/api/studio/r2-upload-url")
+def get_r2_upload_url(
+    event_id: str = Form(...),
+    photo_hash: str = Form(...),
+    filename: str = Form(default="photo.jpg"),
+    content_type: str = Form(default="image/jpeg"),
+    auth: dict = Depends(require_studio)
+):
+    if not is_r2_configured():
+        raise HTTPException(status_code=503, detail="R2_NOT_CONFIGURED")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0)
+            FROM events e JOIN studios s ON e.studio_id = s.id
+            WHERE e.id = %s
+        """, (event_id,))
+        row = cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Event not found")
+        studio_id, photos_uploaded, bonus_credits = row
+        if studio_id != auth["sub"]:
+            raise HTTPException(status_code=403, detail="Unauthorized")
+
+        # Duplicate check before uploading to R2
+        cursor.execute(
+            "SELECT photo_url FROM event_photos WHERE event_id=%s AND photo_hash=%s",
+            (event_id, photo_hash)
+        )
+        existing = cursor.fetchone()
+        if existing:
+            return {"status": "duplicate", "url": existing[0]}
+
+        active_plan = check_and_sync_plan(cursor, conn, studio_id)
+        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT + (bonus_credits or 0):
+            raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+
+        ctype = (content_type or "image/jpeg").strip().lower()
+        ext = ALLOWED_R2_IMAGE_TYPES.get(ctype)
+        if not ext:
+            fname_ext = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
+            if fname_ext in ("jpg", "jpeg", "png", "webp", "heic", "heif"):
+                ext = "jpg" if fname_ext == "jpeg" else fname_ext
+                ctype = "image/jpeg" if ext == "jpg" else f"image/{ext}"
+            else:
+                raise HTTPException(status_code=400, detail="Unsupported image format")
+
+        object_key = f"events/{event_id}/{uuid.uuid4().hex}.{ext}"
+        presigned_url = get_r2_client().generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": R2_BUCKET,
+                "Key": object_key,
+                "ContentType": ctype,
+            },
+            ExpiresIn=900,
+        )
+        public_url = f"{R2_PUBLIC_BASE_URL}/{object_key}"
+        return {
+            "status": "success",
+            "storage": "r2",
+            "upload_url": presigned_url,
+            "public_url": public_url,
+            "key": object_key,
+            "content_type": ctype,
+            "storage_mode": STORAGE_MODE,
+        }
+    finally:
+        conn.close()
+
+
 @app.post("/api/studio/register-photo")
 def register_uploaded_photo(
     event_id: str = Form(...),
@@ -1656,9 +1854,11 @@ def register_uploaded_photo(
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
-        # SSRF protection: ensure URL strictly belongs to this studio's Cloudinary & event folder
-        if not is_valid_event_cloudinary_url(photo_url, cloud_name, prefix):
-            raise HTTPException(status_code=400, detail="Invalid Cloudinary photo URL for this event")
+        # SSRF protection: ensure URL strictly belongs to this event (R2 or studio's Cloudinary)
+        is_valid_r2 = is_valid_event_r2_url(photo_url, event_id)
+        is_valid_cld = bool(cloud_name and prefix and is_valid_event_cloudinary_url(photo_url, cloud_name, prefix))
+        if not (is_valid_r2 or is_valid_cld):
+            raise HTTPException(status_code=400, detail="Invalid photo URL for this event")
 
         # Sync plan expiry BEFORE any INSERT so conn.commit() inside check_and_sync_plan never commits an uncounted photo
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
@@ -1887,17 +2087,18 @@ def delete_single_photo(
             raise HTTPException(status_code=404, detail="Event not found")
 
         prefix, c_name, a_key, a_secret, studio_id = row
-        a_secret = decrypt_api_secret(a_secret)
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
-        if not is_valid_event_cloudinary_url(photo_url, c_name, prefix):
+        if is_valid_event_r2_url(photo_url, event_id):
+            r2_delete_object_by_url(photo_url)
+        elif c_name and a_key and a_secret and is_valid_event_cloudinary_url(photo_url, c_name, prefix):
+            a_secret = decrypt_api_secret(a_secret)
+            start_index = photo_url.find(prefix)
+            public_id = photo_url[start_index:].rsplit('.', 1)[0]
+            cloudinary.uploader.destroy(public_id, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
+        else:
             raise HTTPException(status_code=400, detail="Invalid photo URL for this event")
-        start_index = photo_url.find(prefix)
-
-        public_id = photo_url[start_index:].rsplit('.', 1)[0]
-
-        cloudinary.uploader.destroy(public_id, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
 
         cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
         ev_col = cursor.fetchone()
@@ -1972,13 +2173,20 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
         if collection_id:
             rekognition_delete_collection(collection_id)
 
-        try:
-            for _ in range(10):
-                del_res = cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
-                if not (isinstance(del_res, dict) and del_res.get("partial")):
-                    break
-        except Exception as e:
-            print(f"Cloudinary cleanup warning for event {event_id}: {e}")
+        if is_r2_configured():
+            try:
+                r2_delete_event_prefix(event_id)
+            except Exception as r2_err:
+                print(f"R2 cleanup warning for event {event_id}: {r2_err}")
+
+        if c_name and a_key and a_secret:
+            try:
+                for _ in range(10):
+                    del_res = cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
+                    if not (isinstance(del_res, dict) and del_res.get("partial")):
+                        break
+            except Exception as e:
+                print(f"Cloudinary cleanup warning for event {event_id}: {e}")
 
         if photos_in_event > 0:
             cursor.execute(
