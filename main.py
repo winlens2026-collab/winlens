@@ -905,6 +905,24 @@ def init_db():
         )
     ''')
     cursor.execute('''
+        CREATE TABLE IF NOT EXISTS daily_email_quota (
+            day_ist TEXT NOT NULL,
+            category TEXT NOT NULL,
+            sent_count INTEGER DEFAULT 0,
+            PRIMARY KEY (day_ist, category)
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS signup_otps (
+            canonical_email TEXT PRIMARY KEY,
+            email TEXT NOT NULL,
+            otp_hash TEXT NOT NULL,
+            expires_at TIMESTAMP NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor.execute('''
         CREATE TABLE IF NOT EXISTS error_logs (
             id TEXT PRIMARY KEY,
             fingerprint TEXT UNIQUE,
@@ -1246,6 +1264,152 @@ def rekognition_delete_collection(collection_id: str):
 # ==========================================
 # STUDIO AUTH & PROFILE ROUTES
 # ==========================================
+DAILY_SIGNUP_OTP_CAP = 40
+DAILY_EXPIRY_REMINDER_CAP = 25
+
+
+def _today_ist_str() -> str:
+    tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    return datetime.datetime.now(tz).strftime("%Y-%m-%d")
+
+
+def _try_reserve_daily_email(category: str, limit: int) -> bool:
+    """Atomically reserve 1 daily email slot in PostgreSQL (shared across workers)."""
+    day = _today_ist_str()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO daily_email_quota (day_ist, category, sent_count) VALUES (%s, %s, 0) ON CONFLICT DO NOTHING",
+            (day, category),
+        )
+        cur.execute(
+            "UPDATE daily_email_quota SET sent_count = sent_count + 1 WHERE day_ist = %s AND category = %s AND sent_count < %s RETURNING sent_count",
+            (day, category, limit),
+        )
+        ok = cur.fetchone() is not None
+        conn.commit()
+        return ok
+    except Exception:
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+def _refund_daily_email(category: str):
+    """Release a reserved slot if the email API call failed."""
+    day = _today_ist_str()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE daily_email_quota SET sent_count = GREATEST(0, sent_count - 1) WHERE day_ist = %s AND category = %s",
+            (day, category),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def _hash_signup_otp(canonical_email: str, otp: str) -> str:
+    salt = os.environ.get("JWT_SECRET", "winlens-otp")[:24]
+    return hashlib.sha256(f"{salt}:{canonical_email}:{otp}".encode("utf-8")).hexdigest()
+
+
+@app.post("/api/studio/send-signup-otp")
+def send_signup_otp(
+    request: Request,
+    name: str = Form(...),
+    email: str = Form(...),
+    password: str = Form(...),
+):
+    import secrets
+    _otp_ip = get_client_ip(request)
+    rate_limiter.check("signup_otp", _otp_ip, limit=3, window_seconds=300)
+    rate_limiter.check("signup_otp_day", _otp_ip, limit=5, window_seconds=86400)
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 100:
+        raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    clean_email = email.strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if is_disposable_email(clean_email):
+        raise HTTPException(status_code=400, detail="Temporary/disposable emails are not allowed. Please use a real email address.")
+    canonical_email = normalize_email_for_dedup(clean_email)
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM studios WHERE canonical_email = %s LIMIT 1", (canonical_email,))
+        if cursor.fetchone():
+            raise HTTPException(status_code=400, detail="An account with this email already exists. Please sign in.")
+        cursor.execute(
+            "SELECT EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - created_at)) FROM signup_otps WHERE canonical_email = %s",
+            (canonical_email,),
+        )
+        prev_otp = cursor.fetchone()
+        if prev_otp and prev_otp[0] is not None and float(prev_otp[0]) < 60:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a minute before requesting a new verification code.",
+            )
+        if not _try_reserve_daily_email("signup_otp", DAILY_SIGNUP_OTP_CAP):
+            raise HTTPException(
+                status_code=429,
+                detail="Email verification is temporarily busy. Please use Continue with Google for instant signup!",
+            )
+        otp = f"{secrets.randbelow(900000) + 100000}"
+        otp_hash = _hash_signup_otp(canonical_email, otp)
+        cursor.execute(
+            """
+            INSERT INTO signup_otps (canonical_email, email, otp_hash, expires_at, attempts, created_at)
+            VALUES (%s, %s, %s, CURRENT_TIMESTAMP + INTERVAL '10 minutes', 0, CURRENT_TIMESTAMP)
+            ON CONFLICT (canonical_email) DO UPDATE SET
+                email = EXCLUDED.email,
+                otp_hash = EXCLUDED.otp_hash,
+                expires_at = EXCLUDED.expires_at,
+                attempts = 0,
+                created_at = CURRENT_TIMESTAMP
+            """,
+            (canonical_email, clean_email, otp_hash),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    subject = f"{otp} is your WinLens Studio verification code"
+    text_body = (
+        f"Hi {clean_name},\n\n"
+        f"Your WinLens Studio verification code is: {otp}\n"
+        f"This code expires in 10 minutes. Do not share it with anyone.\n\n"
+        f"If you did not request this, you can safely ignore this email."
+    )
+    html_body = (
+        '<div style="font-family:Inter,Arial,sans-serif;background:#f8fafc;padding:24px;">'
+        '<div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">'
+        '<div style="background:#0f172a;padding:16px 22px;color:#e5c158;font-weight:800;font-size:16px;">WinLens Studio</div>'
+        '<div style="padding:22px;color:#1e293b;text-align:center;">'
+        f'<p style="margin:0 0 8px;font-size:14px;">Hi <strong>{html_lib.escape(clean_name)}</strong>,</p>'
+        '<p style="margin:0 0 16px;font-size:13px;color:#475569;">Enter this 6-digit code to verify your email and activate your free studio account:</p>'
+        f'<div style="display:inline-block;background:#0f172a;color:#f5d76e;font-size:28px;font-weight:800;letter-spacing:8px;padding:12px 24px;border-radius:12px;margin:4px 0 16px;">{otp}</div>'
+        '<p style="margin:0;font-size:12px;color:#64748b;">Expires in 10 minutes · Never share this code with anyone.</p>'
+        '</div></div></div>'
+    )
+    sent = _send_winlens_email(clean_email, subject, html_body, text_body)
+    if not sent:
+        _refund_daily_email("signup_otp")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not send verification email right now. Please use Continue with Google or try again shortly."
+        )
+    return {"status": "success", "message": "Verification code sent to your email."}
+
+
 @app.post("/api/studio/register")
 def register_studio(
     request: Request,
@@ -1256,7 +1420,8 @@ def register_studio(
     api_key: str = Form(default=""),
     api_secret: str = Form(default=""),
     developer_code: str = Form(default=""),
-    referral_code: str = Form(default="")
+    referral_code: str = Form(default=""),
+    otp: str = Form(default="")
 ):
     rate_limiter.check("register", get_client_ip(request), limit=5, window_seconds=300)
     clean_name = name.strip()
@@ -1298,6 +1463,30 @@ def register_studio(
         cursor.execute("SELECT id FROM studios WHERE canonical_email = %s LIMIT 1", (canonical_email,))
         if cursor.fetchone():
             raise HTTPException(status_code=400, detail="An account with this email already exists.")
+        clean_otp = re.sub(r"\D", "", (otp or "").strip())
+        if len(clean_otp) != 6:
+            raise HTTPException(status_code=400, detail="Please enter the 6-digit verification code sent to your email.")
+        cursor.execute(
+            "SELECT otp_hash, CURRENT_TIMESTAMP > expires_at, COALESCE(attempts, 0) FROM signup_otps WHERE canonical_email = %s",
+            (canonical_email,),
+        )
+        otp_row = cursor.fetchone()
+        if not otp_row:
+            raise HTTPException(status_code=400, detail="Verification code not found. Please request a new code.")
+        stored_hash, is_expired, attempts = otp_row
+        if is_expired:
+            cursor.execute("DELETE FROM signup_otps WHERE canonical_email = %s", (canonical_email,))
+            conn.commit()
+            raise HTTPException(status_code=400, detail="Verification code expired. Please request a new code.")
+        if int(attempts or 0) >= 5:
+            cursor.execute("DELETE FROM signup_otps WHERE canonical_email = %s", (canonical_email,))
+            conn.commit()
+            raise HTTPException(status_code=400, detail="Too many wrong attempts. Please request a new verification code.")
+        if not hmac.compare_digest(_hash_signup_otp(canonical_email, clean_otp), stored_hash):
+            cursor.execute("UPDATE signup_otps SET attempts = COALESCE(attempts, 0) + 1 WHERE canonical_email = %s", (canonical_email,))
+            conn.commit()
+            raise HTTPException(status_code=400, detail="Invalid verification code. Please check your email and try again.")
+        cursor.execute("DELETE FROM signup_otps WHERE canonical_email = %s", (canonical_email,))
         cursor.execute("SELECT COUNT(*) FROM studios WHERE signup_ip = %s AND signup_ip IS NOT NULL AND signup_ip != ''", (signup_ip,))
         dup_ip_flag = bool((cursor.fetchone() or [0])[0] >= 1 and signup_ip not in ("", "unknown"))
         my_ref_code = _generate_referral_code(cursor)
@@ -3980,10 +4169,14 @@ def run_expiry_reminder_sweep() -> dict:
                 "Please download your photos or upgrade your plan to keep the gallery and QR link active without interruption."
             )
             html_body = _build_reminder_html(sname, f"Event expiring in {days_left} days", body, "Open Event & Upgrade")
+            if not _try_reserve_daily_email("expiry_reminder", DAILY_EXPIRY_REMINDER_CAP):
+                break
             if _send_winlens_email(semail, subject, html_body, body):
                 cursor.execute("UPDATE events SET expiry_warned_5d = TRUE WHERE id = %s", (eid,))
                 conn.commit()
                 events_sent += 1
+            else:
+                _refund_daily_email("expiry_reminder")
 
         # 2) Expiring paid studio plans within 5 days
         cursor.execute(
@@ -4008,10 +4201,14 @@ def run_expiry_reminder_sweep() -> dict:
                 "Renew from your dashboard to keep your galleries live, avoid photo expiry, and preserve your Pro QR branding."
             )
             html_body = _build_reminder_html(sname, f"Your plan expires in {days_left} days", body, "Renew Plan Now")
+            if not _try_reserve_daily_email("expiry_reminder", DAILY_EXPIRY_REMINDER_CAP):
+                break
             if _send_winlens_email(semail, subject, html_body, body):
                 cursor.execute("UPDATE studios SET plan_warned_5d = TRUE WHERE id = %s", (sid,))
                 conn.commit()
                 plans_sent += 1
+            else:
+                _refund_daily_email("expiry_reminder")
     except Exception as e:
         conn.rollback()
         logger.warning(f"Expiry reminder sweep error: {e}")
