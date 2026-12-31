@@ -1314,6 +1314,17 @@ def _refund_daily_email(category: str):
         conn.close()
 
 
+def _validate_strong_password(password: str):
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long.")
+    if not re.search(r"[A-Z]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 capital letter (A-Z).")
+    if not re.search(r"[0-9]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 number (0-9).")
+    if not re.search(r"[^A-Za-z0-9]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 special character (!@#$%&*).")
+
+
 def _hash_signup_otp(canonical_email: str, otp: str) -> str:
     salt = os.environ.get("JWT_SECRET", "winlens-otp")[:24]
     return hashlib.sha256(f"{salt}:{canonical_email}:{otp}".encode("utf-8")).hexdigest()
@@ -1333,8 +1344,7 @@ def send_signup_otp(
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 100:
         raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
-    if len(password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    _validate_strong_password(password)
     clean_email = email.strip().lower()
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -1435,8 +1445,7 @@ def register_studio(
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 100:
         raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
-    if len(password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    _validate_strong_password(password)
     cloud_name = cloud_name.strip()
     api_key = api_key.strip()
     api_secret = api_secret.strip()
