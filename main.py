@@ -116,7 +116,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ==========================================
 # WINLENS BUSINESS LOGIC & SECURITY CONFIG
 # ==========================================
-FREE_PHOTO_LIMIT = 150
+FREE_PHOTO_LIMIT = 500
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 if len(JWT_SECRET) < 32:
