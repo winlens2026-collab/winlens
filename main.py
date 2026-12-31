@@ -116,7 +116,107 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ==========================================
 # WINLENS BUSINESS LOGIC & SECURITY CONFIG
 # ==========================================
-FREE_PHOTO_LIMIT = 500
+FREE_PHOTO_LIMIT = 100
+FREE_EVENT_LIMIT = 1
+FREE_EVENT_EXPIRY_DAYS = 14
+EVENT_PASS_PHOTO_LIMIT = 500
+EVENT_PASS_EVENT_LIMIT = 1
+EVENT_PASS_EXPIRY_DAYS = 30
+REFERRAL_QUALIFYING_PLANS = ("pro", "pro_yearly", "plus_monthly", "plus_yearly")
+REFERRER_BONUS_PHOTOS = 300
+REFEREE_BONUS_PHOTOS = 500
+
+DISPOSABLE_EMAIL_DOMAINS = {
+    "tempmail.com", "temp-mail.org", "temp-mail.io", "mailinator.com",
+    "10minutemail.com", "10minutemail.net", "guerrillamail.com", "guerrillamail.info",
+    "guerrillamailblock.com", "sharklasers.com", "yopmail.com", "yopmail.fr",
+    "trashmail.com", "trashmail.net", "throwawaymail.com", "getnada.com",
+    "fakeinbox.com", "dispostable.com", "maildrop.cc", "mohmal.com",
+    "emailondeck.com", "mytemp.email", "burnermail.io", "inboxbear.com",
+    "mintemail.com", "spamgourmet.com", "mailnesia.com", "nada.email",
+}
+
+
+def normalize_email_for_dedup(email: str) -> str:
+    clean = (email or "").strip().lower()
+    if "@" not in clean:
+        return clean
+    local, domain = clean.split("@", 1)
+    if domain == "googlemail.com":
+        domain = "gmail.com"
+    if "+" in local:
+        local = local.split("+", 1)[0]
+    if domain == "gmail.com":
+        local = local.replace(".", "")
+    return f"{local}@{domain}"
+
+
+def is_disposable_email(email: str) -> bool:
+    clean = (email or "").strip().lower()
+    if "@" not in clean:
+        return False
+    domain = clean.split("@", 1)[1].strip()
+    return domain in DISPOSABLE_EMAIL_DOMAINS
+
+
+def _is_free_event_expired(created_at, plan_type: str) -> tuple[bool, int]:
+    """Returns (is_expired, days_left) for Free (14d) & Starter Event Pass (30d)."""
+    p = (plan_type or "free").strip().lower()
+    if p == "free":
+        max_days = FREE_EVENT_EXPIRY_DAYS
+    elif p == "event_149":
+        max_days = EVENT_PASS_EXPIRY_DAYS
+    else:
+        return False, -1
+    if created_at is None:
+        return False, -1
+    dt = created_at
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    elapsed_days = (now_utc - dt).total_seconds() / 86400.0
+    days_left = max(0, int(max_days - elapsed_days + 0.9999))
+    return elapsed_days >= max_days, days_left
+
+
+def _generate_referral_code(cursor) -> str:
+    import secrets
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(20):
+        code = "WL" + "".join(secrets.choice(alphabet) for _ in range(6))
+        cursor.execute("SELECT 1 FROM studios WHERE referral_code = %s LIMIT 1", (code,))
+        if not cursor.fetchone():
+            return code
+    return "WL" + uuid.uuid4().hex[:6].upper()
+
+
+def _resolve_valid_referrer(cursor, ref_code: str, new_canonical_email: str, new_ip: str, exclude_studio_id: str = ""):
+    clean = (ref_code or "").strip().upper()
+    if not clean:
+        return None
+    cursor.execute(
+        "SELECT id, canonical_email, email, signup_ip FROM studios WHERE UPPER(referral_code) = %s LIMIT 1",
+        (clean,)
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    ref_id, ref_canon, ref_email, ref_ip = row
+    if exclude_studio_id and ref_id == exclude_studio_id:
+        return None
+    ref_canon_eff = ref_canon or normalize_email_for_dedup(ref_email or "")
+    if new_canonical_email and ref_canon_eff and ref_canon_eff == new_canonical_email:
+        return None
+    if new_ip and ref_ip and new_ip not in ("", "unknown") and ref_ip == new_ip:
+        return None
+    return ref_id
+
+
+def _photo_limit_for_plan(plan_type: str, bonus_credits: int = 0) -> int:
+    p = (plan_type or "free").strip().lower()
+    if p == "event_149":
+        return EVENT_PASS_PHOTO_LIMIT + (bonus_credits or 0)
+    return FREE_PHOTO_LIMIT + (bonus_credits or 0)
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 if len(JWT_SECRET) < 32:
@@ -834,7 +934,15 @@ def init_db():
         "ALTER TABLE studios ADD COLUMN bonus_photo_credits INTEGER DEFAULT 0",
         "ALTER TABLE studios ADD COLUMN custom_qr_logo TEXT",
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
+        "ALTER TABLE studios ADD COLUMN canonical_email TEXT",
+        "ALTER TABLE studios ADD COLUMN signup_ip TEXT",
+        "ALTER TABLE studios ADD COLUMN duplicate_ip_flag BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE studios ADD COLUMN referral_code TEXT",
+        "ALTER TABLE studios ADD COLUMN referred_by TEXT",
+        "ALTER TABLE studios ADD COLUMN referral_rewarded BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE studios ADD COLUMN referral_count INTEGER DEFAULT 0",
         "ALTER TABLE events ADD COLUMN event_date TEXT",
+        "ALTER TABLE events ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         "ALTER TABLE photo_faces ADD COLUMN face_id TEXT",
         "ALTER TABLE photo_faces ADD COLUMN photo_hash TEXT",
         "ALTER TABLE event_photos ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
@@ -871,6 +979,26 @@ def init_db():
         conn.rollback()
         logger.warning(f"API secret migration warning: {enc_err}")
 
+    # Backfill canonical_email for existing studios
+    try:
+        cursor.execute("SELECT id, email FROM studios WHERE (canonical_email IS NULL OR canonical_email = '') AND email IS NOT NULL")
+        for sid, em in cursor.fetchall():
+            cursor.execute("UPDATE studios SET canonical_email = %s WHERE id = %s", (normalize_email_for_dedup(em), sid))
+        conn.commit()
+    except Exception as ce_err:
+        conn.rollback()
+        logger.warning(f"canonical_email backfill warning: {ce_err}")
+
+    # Backfill referral_code for existing studios
+    try:
+        cursor.execute("SELECT id FROM studios WHERE referral_code IS NULL OR referral_code = ''")
+        for (sid,) in cursor.fetchall():
+            cursor.execute("UPDATE studios SET referral_code = %s WHERE id = %s", (_generate_referral_code(cursor), sid))
+        conn.commit()
+    except Exception as rf_err:
+        conn.rollback()
+        logger.warning(f"referral_code backfill warning: {rf_err}")
+
     conn.close()
 
 
@@ -884,7 +1012,7 @@ def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
     if not row:
         return "free"
     plan_type, plan_expiry = row[0] or "free", row[1]
-    if plan_type in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") and plan_expiry is not None:
+    if plan_type in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") and plan_expiry is not None:
         cursor.execute("SELECT CURRENT_TIMESTAMP > %s", (plan_expiry,))
         expired = cursor.fetchone()[0]
         if expired:
@@ -1124,7 +1252,8 @@ def register_studio(
     cloud_name: str = Form(default=""),
     api_key: str = Form(default=""),
     api_secret: str = Form(default=""),
-    developer_code: str = Form(default="")
+    developer_code: str = Form(default=""),
+    referral_code: str = Form(default="")
 ):
     rate_limiter.check("register", get_client_ip(request), limit=5, window_seconds=300)
     clean_name = name.strip()
@@ -1136,6 +1265,10 @@ def register_studio(
     api_key = api_key.strip()
     api_secret = api_secret.strip()
     email = email.strip().lower()
+    if is_disposable_email(email):
+        raise HTTPException(status_code=400, detail="Temporary/disposable emails are not allowed. Please use a real email address.")
+    canonical_email = normalize_email_for_dedup(email)
+    signup_ip = get_client_ip(request)
 
     has_cloudinary = bool(cloud_name and api_key and api_secret)
     if cloud_name or api_key or api_secret:
@@ -1159,10 +1292,28 @@ def register_studio(
     cursor = conn.cursor()
     studio_id = f"studio_{uuid.uuid4().hex[:8]}"
     try:
+        cursor.execute("SELECT id FROM studios WHERE canonical_email = %s LIMIT 1", (canonical_email,))
+        if cursor.fetchone():
+            raise HTTPException(status_code=400, detail="An account with this email already exists.")
+        cursor.execute("SELECT COUNT(*) FROM studios WHERE signup_ip = %s AND signup_ip IS NOT NULL AND signup_ip != ''", (signup_ip,))
+        dup_ip_flag = bool((cursor.fetchone() or [0])[0] >= 1 and signup_ip not in ("", "unknown"))
+        my_ref_code = _generate_referral_code(cursor)
+        referrer_id = _resolve_valid_referrer(cursor, referral_code, canonical_email, signup_ip, exclude_studio_id=studio_id)
         cursor.execute(
-            "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0)",
-            (studio_id, clean_name, email, hashed_pw, cloud_name, api_key, encrypted_secret, plan)
+            "INSERT INTO studios (id, name, email, canonical_email, signup_ip, duplicate_ip_flag, referral_code, referred_by, referral_rewarded, referral_count, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, FALSE, 0, %s, %s, %s, %s, %s, 0)",
+            (studio_id, clean_name, email, canonical_email, signup_ip, dup_ip_flag, my_ref_code, referrer_id, hashed_pw, cloud_name, api_key, encrypted_secret, plan)
         )
+        if dup_ip_flag:
+            record_error(
+                layer="SECURITY",
+                severity="warning",
+                endpoint="/api/studio/register",
+                method="POST",
+                error_type="DuplicateSignupIP",
+                message=f"Multiple studio signups from same IP ({signup_ip}) — new studio: {clean_name} ({email})",
+                file_name="main.py",
+                fix_hint="Review in Admin Console if this is a free-tier multi-account signup or shared studio Wi-Fi.",
+            )
         conn.commit()
         token = create_access_token(studio_id, "studio", {"name": clean_name})
         return {
@@ -1219,15 +1370,15 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "studio_name": studio_name,
         "plan_type": active_plan,
         "photos_uploaded": photos_uploaded or 0,
-        "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
-        "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
+        "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0),
+        "plan_expiry": expiry_str if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(c_name and a_key and a_secret),
         "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
     }
 
 
 @app.post("/api/studio/google-auth")
-def studio_google_auth(request: Request, credential: str = Form(...)):
+def studio_google_auth(request: Request, credential: str = Form(...), referral_code: str = Form(default="")):
     rate_limiter.check("google_auth", get_client_ip(request), limit=15, window_seconds=60)
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(
@@ -1275,14 +1426,36 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             active_plan = check_and_sync_plan(cursor, conn, studio_id)
             cloudinary_connected = bool(c_name and a_key and a_secret)
         else:
+            if is_disposable_email(email):
+                raise HTTPException(status_code=400, detail="Temporary/disposable emails are not allowed.")
+            canonical_email = normalize_email_for_dedup(email)
+            cursor.execute("SELECT id FROM studios WHERE canonical_email = %s LIMIT 1", (canonical_email,))
+            if cursor.fetchone():
+                raise HTTPException(status_code=400, detail="An account with this Gmail address already exists.")
+            signup_ip = get_client_ip(request)
+            cursor.execute("SELECT COUNT(*) FROM studios WHERE signup_ip = %s AND signup_ip IS NOT NULL AND signup_ip != ''", (signup_ip,))
+            dup_ip_flag = bool((cursor.fetchone() or [0])[0] >= 1 and signup_ip not in ("", "unknown"))
             is_new = True
             studio_id = f"studio_{uuid.uuid4().hex[:8]}"
             studio_name = google_name
             random_pw = hash_password(uuid.uuid4().hex + uuid.uuid4().hex)
+            my_ref_code = _generate_referral_code(cursor)
+            referrer_id = _resolve_valid_referrer(cursor, referral_code, canonical_email, signup_ip, exclude_studio_id=studio_id)
             cursor.execute(
-                "INSERT INTO studios (id, name, email, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, '', '', '', 'free', 0)",
-                (studio_id, studio_name, email, random_pw)
+                "INSERT INTO studios (id, name, email, canonical_email, signup_ip, duplicate_ip_flag, referral_code, referred_by, referral_rewarded, referral_count, password, cloud_name, api_key, api_secret, plan_type, photos_uploaded) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, FALSE, 0, %s, '', '', '', 'free', 0)",
+                (studio_id, studio_name, email, canonical_email, signup_ip, dup_ip_flag, my_ref_code, referrer_id, random_pw)
             )
+            if dup_ip_flag:
+                record_error(
+                    layer="SECURITY",
+                    severity="warning",
+                    endpoint="/api/studio/google-auth",
+                    method="POST",
+                    error_type="DuplicateSignupIP",
+                    message=f"Multiple Google studio signups from same IP ({signup_ip}) — new studio: {studio_name} ({email})",
+                    file_name="main.py",
+                    fix_hint="Review in Admin Console if this is a free-tier multi-account signup or shared studio Wi-Fi.",
+                )
             conn.commit()
             active_plan = "free"
             photos_uploaded = 0
@@ -1300,8 +1473,8 @@ def studio_google_auth(request: Request, credential: str = Form(...)):
             "studio_name": studio_name,
             "plan_type": active_plan,
             "photos_uploaded": photos_uploaded or 0,
-            "free_limit": FREE_PHOTO_LIMIT + (bonus_credits or 0),
-            "plan_expiry": expiry_str if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
+            "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0),
+            "plan_expiry": expiry_str if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
             "cloudinary_connected": cloudinary_connected,
             "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
         }
@@ -1417,24 +1590,71 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
-        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE id = %s",
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo, COALESCE(referral_code, ''), COALESCE(referred_by, ''), COALESCE(referral_rewarded, FALSE), COALESCE(referral_count, 0) FROM studios WHERE id = %s",
         (studio_id,)
     )
     row = cursor.fetchone()
-    conn.close()
     if not row:
+        conn.close()
         raise HTTPException(status_code=404, detail="Studio not found")
+    ref_code_val = row[8]
+    if not ref_code_val:
+        ref_code_val = _generate_referral_code(cursor)
+        cursor.execute("UPDATE studios SET referral_code = %s WHERE id = %s", (ref_code_val, studio_id))
+        conn.commit()
+    conn.close()
     return {
         "status": "success",
         "studio_id": studio_id,
         "studio_name": row[0],
         "plan_type": active_plan,
         "photos_uploaded": row[1] or 0,
-        "free_limit": FREE_PHOTO_LIMIT + (row[6] or 0),
-        "plan_expiry": row[2] if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
+        "free_limit": _photo_limit_for_plan(active_plan, row[6] or 0),
+        "bonus_photo_credits": row[6] or 0,
+        "plan_expiry": row[2] if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
         "custom_qr_logo": (row[7] or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
+        "referral_code": ref_code_val,
+        "has_referrer": bool(row[9]),
+        "referral_rewarded": bool(row[10]),
+        "referral_count": row[11] or 0,
     }
+
+
+@app.post("/api/studio/apply-referral")
+def apply_referral_code(
+    referral_code: str = Form(...),
+    auth: dict = Depends(require_studio)
+):
+    studio_id = auth["sub"]
+    clean_code = (referral_code or "").strip().upper()
+    if not clean_code or len(clean_code) < 4:
+        raise HTTPException(status_code=400, detail="Enter a valid referral code.")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT canonical_email, email, signup_ip, referred_by, COALESCE(referral_rewarded, FALSE) FROM studios WHERE id = %s",
+            (studio_id,)
+        )
+        me = cursor.fetchone()
+        if not me:
+            raise HTTPException(status_code=404, detail="Studio not found")
+        my_canon, my_email, my_ip, existing_ref, already_rewarded = me
+        if existing_ref or already_rewarded:
+            raise HTTPException(status_code=400, detail="A referral code has already been applied to your studio.")
+        my_canon_eff = my_canon or normalize_email_for_dedup(my_email or "")
+        referrer_id = _resolve_valid_referrer(cursor, clean_code, my_canon_eff, my_ip or "", exclude_studio_id=studio_id)
+        if not referrer_id:
+            raise HTTPException(status_code=400, detail="Invalid or self/same-IP referral code.")
+        cursor.execute("UPDATE studios SET referred_by = %s WHERE id = %s", (referrer_id, studio_id))
+        conn.commit()
+        return {
+            "status": "success",
+            "message": "Referral applied! Subscribe to ₹699+ Pro to unlock +500 bonus photos for you and +300 for your friend."
+        }
+    finally:
+        conn.close()
 
 
 @app.post("/api/studio/update-name")
@@ -1551,12 +1771,14 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
         raise HTTPException(status_code=403, detail="Unauthorized studio access")
     conn = get_db_connection()
     cursor = conn.cursor()
+    active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
         """
         SELECT e.id, e.name, e.client_email,
                (SELECT COUNT(*) FROM event_photos ep WHERE ep.event_id = e.id) AS photo_count,
                (SELECT COUNT(*) FROM photo_favorites pf WHERE pf.event_id = e.id) AS fav_count,
-               COALESCE(e.event_date, '') AS event_date
+               COALESCE(e.event_date, '') AS event_date,
+               e.created_at
         FROM events e WHERE e.studio_id=%s
         ORDER BY e.id DESC
         """,
@@ -1564,19 +1786,22 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
     )
     events = cursor.fetchall()
     conn.close()
+    ev_list = []
+    for e in events:
+        is_exp, days_left = _is_free_event_expired(e[6], active_plan)
+        ev_list.append({
+            "id": e[0],
+            "name": e[1],
+            "client_email": e[2],
+            "photo_count": e[3] or 0,
+            "fav_count": e[4] or 0,
+            "event_date": e[5] or "",
+            "is_expired": is_exp,
+            "expires_in_days": days_left,
+        })
     return {
         "status": "success",
-        "events": [
-            {
-                "id": e[0],
-                "name": e[1],
-                "client_email": e[2],
-                "photo_count": e[3] or 0,
-                "fav_count": e[4] or 0,
-                "event_date": e[5] or "",
-            }
-            for e in events
-        ]
+        "events": ev_list,
     }
 
 
@@ -1594,6 +1819,23 @@ def create_event(
     clean_date = (event_date or "").strip()
     if clean_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_date):
         raise HTTPException(status_code=400, detail="Invalid event date format (use YYYY-MM-DD)")
+
+    lim_conn = get_db_connection()
+    try:
+        lim_cur = lim_conn.cursor()
+        active_plan = check_and_sync_plan(lim_cur, lim_conn, studio_id)
+        if active_plan in ("free", "event_149"):
+            max_ev = FREE_EVENT_LIMIT if active_plan == "free" else EVENT_PASS_EVENT_LIMIT
+            lim_cur.execute("SELECT COUNT(*) FROM events WHERE studio_id = %s", (studio_id,))
+            ev_count = (lim_cur.fetchone() or [0])[0]
+            if ev_count >= max_ev:
+                raise HTTPException(
+                    status_code=403,
+                    detail="FREE_EVENT_LIMIT_REACHED: Your current plan allows 1 active event only. Delete the existing event or upgrade to Pro/Studio Plus."
+                )
+    finally:
+        lim_conn.close()
+
     event_id = f"event_{uuid.uuid4().hex[:16]}"
     cloudinary_prefix = f"todostudio_events/{event_id}"
     hashed_client_pw = hash_password(client_password)
@@ -1722,7 +1964,7 @@ def get_upload_signature(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
-        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT + (bonus_credits or 0):
+        if active_plan in ("free", "event_149") and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0):
             raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
 
         timestamp = int(time.time())
@@ -1794,7 +2036,7 @@ def get_r2_upload_url(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
-        if active_plan == "free" and (photos_uploaded or 0) >= FREE_PHOTO_LIMIT + (bonus_credits or 0):
+        if active_plan in ("free", "event_149") and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0):
             raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
 
         ctype = (content_type or "image/jpeg").strip().lower()
@@ -1886,7 +2128,8 @@ def register_uploaded_photo(
                 "url": existing[0] if existing else photo_url,
                 "faces_detected": 0
             }
-        if active_plan == "free":
+        if active_plan in ("free", "event_149"):
+            base_lim = EVENT_PASS_PHOTO_LIMIT if active_plan == "event_149" else FREE_PHOTO_LIMIT
             cursor.execute(
                 """
                 UPDATE studios
@@ -1894,7 +2137,7 @@ def register_uploaded_photo(
                 WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
-                (studio_id, FREE_PHOTO_LIMIT)
+                (studio_id, base_lim)
             )
             if not cursor.fetchone():
                 conn.rollback()
@@ -2221,6 +2464,7 @@ def create_payment_order(
 ):
     studio_id = auth["sub"]
     PLAN_AMOUNTS = {
+        "event_149": 14900,
         "monthly": 69900,
         "pro": 69900,
         "yearly": 499900,
@@ -2236,13 +2480,14 @@ def create_payment_order(
     else:
         raise HTTPException(status_code=400, detail="Invalid plan_type")
     TARGET_DB_PLAN = {
+        "event_149": "event_149",
         "monthly": "pro",
         "yearly": "pro_yearly",
         "pro_yearly": "pro_yearly",
         "plus_monthly": "plus_monthly",
         "plus_yearly": "plus_yearly",
     }
-    PLAN_RANK = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4, "developer": 99}
+    PLAN_RANK = {"free": 0, "event_149": 1, "pro": 2, "pro_yearly": 3, "plus_monthly": 4, "plus_yearly": 5, "developer": 99}
     target_db_plan = TARGET_DB_PLAN.get(clean_plan, "pro")
     chk_conn = get_db_connection()
     try:
@@ -2304,6 +2549,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             (payment_id, order_id)
         )
         REDEEM_MAP = {
+            "event_149": ("event_149", "30 days"),
             "monthly": ("pro", "1 month"),
             "pro": ("pro", "1 month"),
             "yearly": ("pro_yearly", "1 year"),
@@ -2315,7 +2561,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
         cur_plan_row = cursor.fetchone()
         cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
-        plan_rank = {"free": 0, "pro": 1, "pro_yearly": 2, "plus_monthly": 3, "plus_yearly": 4, "developer": 99}
+        plan_rank = {"free": 0, "event_149": 1, "pro": 2, "pro_yearly": 3, "plus_monthly": 4, "plus_yearly": 5, "developer": 99}
         if cur_plan == new_db_plan:
             cursor.execute(
                 f"UPDATE studios SET plan_type = %s, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
@@ -2338,6 +2584,23 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 f"UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
                 (new_db_plan, studio_id)
             )
+        # Referral reward trigger: ONLY on ₹699+ qualifying paid plans (NOT free, NOT ₹149 event pass)
+        if new_db_plan in REFERRAL_QUALIFYING_PLANS:
+            cursor.execute(
+                "SELECT referred_by, COALESCE(referral_rewarded, FALSE) FROM studios WHERE id = %s FOR UPDATE",
+                (studio_id,)
+            )
+            rf_row = cursor.fetchone()
+            if rf_row and rf_row[0] and not rf_row[1]:
+                referrer_id = rf_row[0]
+                cursor.execute(
+                    "UPDATE studios SET bonus_photo_credits = COALESCE(bonus_photo_credits, 0) + %s, referral_rewarded = TRUE WHERE id = %s",
+                    (REFEREE_BONUS_PHOTOS, studio_id)
+                )
+                cursor.execute(
+                    "UPDATE studios SET bonus_photo_credits = COALESCE(bonus_photo_credits, 0) + %s, referral_count = COALESCE(referral_count, 0) + 1 WHERE id = %s",
+                    (REFERRER_BONUS_PHOTOS, referrer_id)
+                )
         conn.commit()
         return db_plan_duration
     except HTTPException:
@@ -2628,14 +2891,24 @@ def get_guest_event_info(event_id: str):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT e.name, s.name FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s",
+        "SELECT e.name, s.name, e.created_at, s.id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s",
         (event_id,)
     )
     row = cursor.fetchone()
-    conn.close()
     if not row:
+        conn.close()
         raise HTTPException(status_code=404, detail="Event not found")
-    return {"status": "success", "event_name": row[0], "studio_name": row[1]}
+    active_plan = check_and_sync_plan(cursor, conn, row[3])
+    conn.close()
+    is_exp, days_left = _is_free_event_expired(row[2], active_plan)
+    return {
+        "status": "success",
+        "event_name": row[0],
+        "studio_name": row[1],
+        "is_expired": is_exp,
+        "expires_in_days": days_left,
+        "plan_type": "free" if active_plan == "free" else "paid",
+    }
 
 
 @app.post("/api/guest/search")
@@ -2643,11 +2916,16 @@ def guest_search(request: Request, event_id: str = Form(...), selfie: UploadFile
     rate_limiter.check("guest_ip", get_client_ip(request), limit=120, window_seconds=60)
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
+    cursor.execute("SELECT e.collection_id, e.created_at, e.studio_id FROM events e WHERE e.id=%s", (event_id,))
     row = cursor.fetchone()
-    conn.close()
     if not row or not row[0]:
+        conn.close()
         raise HTTPException(status_code=404, detail="Event or Collection not found")
+    active_plan = check_and_sync_plan(cursor, conn, row[2])
+    conn.close()
+    is_exp, _ = _is_free_event_expired(row[1], active_plan)
+    if is_exp:
+        raise HTTPException(status_code=403, detail="This event gallery has expired. Please contact the studio.")
     rate_limiter.check("guest_event", event_id, limit=300, window_seconds=60)
     collection_id = row[0]
 
@@ -2708,7 +2986,11 @@ def admin_get_studios():
             id, name, email, plan_type, photos_uploaded, cloud_name, 
             TO_CHAR(created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH12:MI AM'),
             TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'),
-            COALESCE(bonus_photo_credits, 0) 
+            COALESCE(bonus_photo_credits, 0),
+            COALESCE(signup_ip, ''),
+            COALESCE(duplicate_ip_flag, FALSE),
+            COALESCE(referral_code, ''),
+            COALESCE(referral_count, 0)
         FROM studios ORDER BY id DESC
     """)
     studios = cursor.fetchall()
@@ -2722,6 +3004,8 @@ def admin_get_studios():
             dur = "Lifetime"
         elif p in ("plus_yearly", "pro_yearly"):
             dur = "1 Year"
+        elif p == "event_149":
+            dur = "30 Days"
         elif p in ("plus_monthly", "pro"):
             dur = "1 Month"
         elif p == "developer":
@@ -2739,7 +3023,11 @@ def admin_get_studios():
             "plan_expiry": exp or ("Lifetime" if p == "free" else "N/A"),
             "plan_duration": dur,
             "expiry_date": exp,
-            "bonus_credits": s[8] or 0
+            "bonus_credits": s[8] or 0,
+            "signup_ip": s[9] or "",
+            "duplicate_ip_flag": bool(s[10]),
+            "referral_code": s[11] or "",
+            "referral_count": s[12] or 0,
         })
     return {"status": "success", "studios": result}
 
@@ -2748,7 +3036,7 @@ def admin_get_studios():
 def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     plan_type = plan_type.strip().lower()
     email = email.strip().lower()
-    if plan_type not in ("free", "pro", "pro_yearly", "developer", "plus_monthly", "plus_yearly"):
+    if plan_type not in ("free", "event_149", "pro", "pro_yearly", "developer", "plus_monthly", "plus_yearly"):
         raise HTTPException(status_code=400, detail="plan_type must be free, pro, pro_yearly, plus_monthly, plus_yearly or developer")
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -2760,6 +3048,13 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
                 (plan_type, email)
             )
             dur = "Lifetime" if plan_type == 'free' else "No Expiry"
+        elif plan_type == 'event_149':
+            cursor.execute(
+                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE email = %s "
+                "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
+                (plan_type, email)
+            )
+            dur = "30 Days"
         elif plan_type in ('plus_yearly', 'pro_yearly'):
             cursor.execute(
                 "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s "
