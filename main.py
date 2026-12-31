@@ -3478,6 +3478,11 @@ def admin_delete_studio(email: str = Form(...)):
             cursor.execute("DELETE FROM event_photos WHERE event_id = %s", (ev_id,))
             if coll_id:
                 rekognition_delete_collection(coll_id)
+            if is_r2_configured():
+                try:
+                    r2_delete_event_prefix(ev_id)
+                except Exception as _r2_err:
+                    logger.warning(f"R2 cleanup failed while deleting studio {studio_id} event {ev_id}: {_r2_err}")
 
         cursor.execute("DELETE FROM events WHERE studio_id = %s", (studio_id,))
         cursor.execute("DELETE FROM studios WHERE id = %s", (studio_id,))
