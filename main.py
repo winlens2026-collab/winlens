@@ -127,6 +127,15 @@ PRO_MONTHLY_PHOTO_LIMIT = 3000
 PRO_YEARLY_PHOTO_LIMIT = 21000
 PLUS_MONTHLY_PHOTO_LIMIT = 6500
 PLUS_YEARLY_PHOTO_LIMIT = 45000
+STORAGE_LIMIT_GB_BY_PLAN = {
+    "free": 1.0,
+    "event_149": 5.0,
+    "pro": 35.0,
+    "pro_yearly": 100.0,
+    "plus_monthly": 90.0,
+    "plus_yearly": 250.0,
+    "developer": 500.0,
+}
 REFERRAL_QUALIFYING_PLANS = ("pro", "pro_yearly", "plus_monthly", "plus_yearly")
 REFERRER_BONUS_PHOTOS = 300
 REFEREE_BONUS_PHOTOS = 500
@@ -456,7 +465,7 @@ def classify_and_suggest_fix(layer: str, error_type: str, message: str, endpoint
 
 def _prune_error_logs_db(cursor):
     cursor.execute(
-        f"DELETE FROM error_logs WHERE last_seen < NOW() - INTERVAL '{ERROR_LOG_RETENTION_DAYS} days'"
+        "DELETE FROM error_logs WHERE last_seen < NOW() - make_interval(days => %s)", (ERROR_LOG_RETENTION_DAYS,)
     )
     cursor.execute(
         """
@@ -1764,6 +1773,7 @@ def _compute_studio_r2_usage(studio_id: str) -> dict:
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
+        active_plan_key = check_and_sync_plan(cursor, conn, studio_id)
         cursor.execute("SELECT id FROM events WHERE studio_id = %s", (studio_id,))
         event_ids = [r[0] for r in cursor.fetchall()]
     finally:
@@ -1782,17 +1792,19 @@ def _compute_studio_r2_usage(studio_id: str) -> dict:
 
     used_mb = round(total_bytes / (1024 ** 2), 2)
     used_gb = round(total_bytes / (1024 ** 3), 3)
-    free_pool_gb = 10.0
-    used_percent = round(min(100.0, (total_bytes / (free_pool_gb * (1024 ** 3))) * 100.0), 2)
+    limit_gb = STORAGE_LIMIT_GB_BY_PLAN.get((active_plan_key or "free").lower(), 1.0)
+    used_percent = round(min(100.0, (total_bytes / (limit_gb * (1024 ** 3))) * 100.0), 2)
     return {
         "status": "success",
         "storage_mode": "r2",
         "provider": "WinLens Cloud (R2)",
+        "plan_type": active_plan_key,
         "r2_used_bytes": total_bytes,
         "r2_used_mb": used_mb,
         "r2_used_gb": used_gb,
         "r2_photo_count": object_count,
-        "r2_free_limit_gb": free_pool_gb,
+        "r2_limit_gb": limit_gb,
+        "r2_free_limit_gb": limit_gb,
         "storage_used_gb": round(total_bytes / (1024 ** 3), 2),
         "used_percent": used_percent,
     }
@@ -1908,6 +1920,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "photos_uploaded": row[1] or 0,
         "free_limit": _photo_limit_for_plan(active_plan, row[6] or 0, row[12] or 0),
         "bonus_photo_credits": row[6] or 0,
+        "event_pass_bonus_photos": row[12] or 0,
         "plan_expiry": row[2] if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
         "custom_qr_logo": (row[7] or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
@@ -3041,13 +3054,18 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 )
                 cursor.execute(
                     "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
-                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC LIMIT 1)",
+                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC NULLS LAST LIMIT 1)",
                     (studio_id,)
                 )
             else:
+                base_cap = _photo_limit_for_plan(new_db_plan, 0, 0)
                 cursor.execute(
-                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, photos_uploaded = 0, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
-                    (new_db_plan, studio_id)
+                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, "
+                    f"bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)), "
+                    f"photos_uploaded = 0, "
+                    f"plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' "
+                    f"WHERE id = %s",
+                    (new_db_plan, base_cap, studio_id)
                 )
         elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
             logger.warning(f"Skipped accidental downgrade for studio {studio_id}: keeping {cur_plan} instead of {new_db_plan}")
@@ -3069,7 +3087,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 )
                 cursor.execute(
                     "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
-                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC LIMIT 1)",
+                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC NULLS LAST LIMIT 1)",
                     (studio_id,)
                 )
             else:
@@ -3550,7 +3568,7 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
             )
             cursor.execute(
                 "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
-                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE email = %s LIMIT 1) ORDER BY created_at DESC LIMIT 1)",
+                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE email = %s LIMIT 1) ORDER BY created_at DESC NULLS LAST LIMIT 1)",
                 (email,)
             )
             dur = "30 Days"
@@ -3569,7 +3587,10 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
             )
             dur = "1 Month"
         row = cursor.fetchone()
-        new_exp = row[0] if row else None
+        if not row:
+            conn.rollback()
+            raise HTTPException(status_code=404, detail="Studio not found")
+        new_exp = row[0]
         conn.commit()
         return {"status": "success", "plan": plan_type, "plan_duration": dur, "expiry_date": new_exp}
     except Exception as e:
