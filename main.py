@@ -123,6 +123,10 @@ FREE_EVENT_EXPIRY_DAYS = 14
 EVENT_PASS_PHOTO_LIMIT = 500
 EVENT_PASS_EVENT_LIMIT = 1
 EVENT_PASS_EXPIRY_DAYS = 30
+PRO_MONTHLY_PHOTO_LIMIT = 3000
+PRO_YEARLY_PHOTO_LIMIT = 21000
+PLUS_MONTHLY_PHOTO_LIMIT = 6500
+PLUS_YEARLY_PHOTO_LIMIT = 45000
 REFERRAL_QUALIFYING_PLANS = ("pro", "pro_yearly", "plus_monthly", "plus_yearly")
 REFERRER_BONUS_PHOTOS = 300
 REFEREE_BONUS_PHOTOS = 500
@@ -213,11 +217,20 @@ def _resolve_valid_referrer(cursor, ref_code: str, new_canonical_email: str, new
     return ref_id
 
 
-def _photo_limit_for_plan(plan_type: str, bonus_credits: int = 0) -> int:
+def _photo_limit_for_plan(plan_type: str, bonus_credits: int = 0, event_pass_bonus: int = 0) -> int:
     p = (plan_type or "free").strip().lower()
+    b = bonus_credits or 0
     if p == "event_149":
-        return EVENT_PASS_PHOTO_LIMIT + (bonus_credits or 0)
-    return FREE_PHOTO_LIMIT + (bonus_credits or 0)
+        return EVENT_PASS_PHOTO_LIMIT + b + (event_pass_bonus or 0)
+    if p == "pro":
+        return PRO_MONTHLY_PHOTO_LIMIT + b
+    if p == "pro_yearly":
+        return PRO_YEARLY_PHOTO_LIMIT + b
+    if p == "plus_monthly":
+        return PLUS_MONTHLY_PHOTO_LIMIT + b
+    if p == "plus_yearly":
+        return PLUS_YEARLY_PHOTO_LIMIT + b
+    return FREE_PHOTO_LIMIT + b
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 if len(JWT_SECRET) < 32:
@@ -962,6 +975,7 @@ def init_db():
         "ALTER TABLE studios ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         "ALTER TABLE studios ADD COLUMN plan_expiry TIMESTAMP",
         "ALTER TABLE studios ADD COLUMN bonus_photo_credits INTEGER DEFAULT 0",
+        "ALTER TABLE studios ADD COLUMN event_pass_bonus_photos INTEGER DEFAULT 0",
         "ALTER TABLE studios ADD COLUMN custom_qr_logo TEXT",
         "ALTER TABLE events ADD COLUMN collection_id TEXT",
         "ALTER TABLE studios ADD COLUMN canonical_email TEXT",
@@ -1049,7 +1063,7 @@ def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
         expired = cursor.fetchone()[0]
         if expired:
             cursor.execute(
-                "UPDATE studios SET plan_type = 'free', plan_expiry = NULL WHERE id = %s",
+                "UPDATE studios SET plan_type = 'free', plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE id = %s",
                 (studio_id,)
             )
             conn.commit()
@@ -1277,6 +1291,7 @@ def rekognition_delete_collection(collection_id: str):
 # ==========================================
 DAILY_SIGNUP_OTP_CAP = 40
 DAILY_EXPIRY_REMINDER_CAP = 25
+DAILY_PAYMENT_EMAIL_CAP = 20
 
 
 def _today_ist_str() -> str:
@@ -1561,7 +1576,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE LOWER(email)=%s",
+        "SELECT id, name, password, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo, COALESCE(event_pass_bonus_photos, 0) FROM studios WHERE LOWER(email)=%s",
         (email,)
     )
     studio = cursor.fetchone()
@@ -1569,7 +1584,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         conn.close()
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo = studio
+    studio_id, studio_name, stored_pw, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo, event_pass_bonus = studio
     is_valid, needs_rehash = verify_password(password, stored_pw)
     if not is_valid:
         conn.close()
@@ -1590,7 +1605,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         "studio_name": studio_name,
         "plan_type": active_plan,
         "photos_uploaded": photos_uploaded or 0,
-        "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0),
+        "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0),
         "plan_expiry": expiry_str if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(c_name and a_key and a_secret),
         "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
@@ -1636,13 +1651,13 @@ def studio_google_auth(request: Request, credential: str = Form(...), referral_c
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo FROM studios WHERE LOWER(email)=%s",
+            "SELECT id, name, plan_type, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo, COALESCE(event_pass_bonus_photos, 0) FROM studios WHERE LOWER(email)=%s",
             (email,)
         )
         studio = cursor.fetchone()
         is_new = False
         if studio:
-            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo = studio
+            studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo, event_pass_bonus = studio
             active_plan = check_and_sync_plan(cursor, conn, studio_id)
             cloudinary_connected = bool(c_name and a_key and a_secret)
         else:
@@ -1680,6 +1695,7 @@ def studio_google_auth(request: Request, credential: str = Form(...), referral_c
             active_plan = "free"
             photos_uploaded = 0
             bonus_credits = 0
+            event_pass_bonus = 0
             custom_qr_logo = ""
             expiry_str = None
             cloudinary_connected = False
@@ -1693,7 +1709,7 @@ def studio_google_auth(request: Request, credential: str = Form(...), referral_c
             "studio_name": studio_name,
             "plan_type": active_plan,
             "photos_uploaded": photos_uploaded or 0,
-            "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0),
+            "free_limit": _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0),
             "plan_expiry": expiry_str if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
             "cloudinary_connected": cloudinary_connected,
             "custom_qr_logo": (custom_qr_logo or "") if active_plan in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer") else "",
@@ -1871,7 +1887,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
     cursor.execute(
-        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo, COALESCE(referral_code, ''), COALESCE(referred_by, ''), COALESCE(referral_rewarded, FALSE), COALESCE(referral_count, 0) FROM studios WHERE id = %s",
+        "SELECT name, photos_uploaded, TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), cloud_name, api_key, api_secret, COALESCE(bonus_photo_credits, 0), custom_qr_logo, COALESCE(referral_code, ''), COALESCE(referred_by, ''), COALESCE(referral_rewarded, FALSE), COALESCE(referral_count, 0), COALESCE(event_pass_bonus_photos, 0) FROM studios WHERE id = %s",
         (studio_id,)
     )
     row = cursor.fetchone()
@@ -1890,7 +1906,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
         "studio_name": row[0],
         "plan_type": active_plan,
         "photos_uploaded": row[1] or 0,
-        "free_limit": _photo_limit_for_plan(active_plan, row[6] or 0),
+        "free_limit": _photo_limit_for_plan(active_plan, row[6] or 0, row[12] or 0),
         "bonus_photo_credits": row[6] or 0,
         "plan_expiry": row[2] if active_plan in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") else None,
         "cloudinary_connected": bool(row[3] and row[4] and row[5]),
@@ -2024,8 +2040,7 @@ def change_studio_password(
     auth: dict = Depends(require_studio)
 ):
     studio_id = auth["sub"]
-    if len(new_password) < 6:
-        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+    _validate_strong_password(new_password)
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT password FROM studios WHERE id = %s", (studio_id,))
@@ -2221,14 +2236,14 @@ def get_upload_signature(
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0)
+            SELECT e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0), COALESCE(s.event_pass_bonus_photos, 0)
             FROM events e JOIN studios s ON e.studio_id = s.id
             WHERE e.id = %s
         ''', (event_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
-        prefix, c_name, a_key, a_secret, studio_id, photos_uploaded, bonus_credits = row
+        prefix, c_name, a_key, a_secret, studio_id, photos_uploaded, bonus_credits, event_pass_bonus = row
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
         if not (c_name and a_key and a_secret):
@@ -2245,8 +2260,9 @@ def get_upload_signature(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
-        if active_plan in ("free", "event_149") and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0):
-            raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+        if active_plan != "developer" and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0):
+            err_code = "FREE_LIMIT_REACHED" if active_plan in ("free", "event_149") else "PLAN_LIMIT_REACHED"
+            raise HTTPException(status_code=403, detail=err_code)
 
         timestamp = int(time.time())
         params_to_sign = {"folder": prefix, "timestamp": timestamp}
@@ -2296,14 +2312,14 @@ def get_r2_upload_url(
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0)
+            SELECT s.id, s.photos_uploaded, COALESCE(s.bonus_photo_credits, 0), COALESCE(s.event_pass_bonus_photos, 0)
             FROM events e JOIN studios s ON e.studio_id = s.id
             WHERE e.id = %s
         """, (event_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
-        studio_id, photos_uploaded, bonus_credits = row
+        studio_id, photos_uploaded, bonus_credits, event_pass_bonus = row
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
@@ -2317,8 +2333,9 @@ def get_r2_upload_url(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
-        if active_plan in ("free", "event_149") and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0):
-            raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+        if active_plan != "developer" and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0):
+            err_code = "FREE_LIMIT_REACHED" if active_plan in ("free", "event_149") else "PLAN_LIMIT_REACHED"
+            raise HTTPException(status_code=403, detail=err_code)
 
         ctype = (content_type or "image/jpeg").strip().lower()
         ext = ALLOWED_R2_IMAGE_TYPES.get(ctype)
@@ -2409,8 +2426,25 @@ def register_uploaded_photo(
                 "url": existing[0] if existing else photo_url,
                 "faces_detected": 0
             }
-        if active_plan in ("free", "event_149"):
-            base_lim = EVENT_PASS_PHOTO_LIMIT if active_plan == "event_149" else FREE_PHOTO_LIMIT
+        if active_plan == "developer":
+            cursor.execute(
+                "UPDATE studios SET photos_uploaded = photos_uploaded + 1 WHERE id = %s",
+                (studio_id,)
+            )
+        elif active_plan == "event_149":
+            cursor.execute(
+                """
+                UPDATE studios
+                SET photos_uploaded = photos_uploaded + 1
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
+                RETURNING photos_uploaded
+                """,
+                (studio_id, EVENT_PASS_PHOTO_LIMIT)
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+        elif active_plan == "free":
             cursor.execute(
                 """
                 UPDATE studios
@@ -2418,16 +2452,30 @@ def register_uploaded_photo(
                 WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
-                (studio_id, base_lim)
+                (studio_id, FREE_PHOTO_LIMIT)
             )
             if not cursor.fetchone():
                 conn.rollback()
                 raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
         else:
+            paid_lim = {
+                "pro": PRO_MONTHLY_PHOTO_LIMIT,
+                "pro_yearly": PRO_YEARLY_PHOTO_LIMIT,
+                "plus_monthly": PLUS_MONTHLY_PHOTO_LIMIT,
+                "plus_yearly": PLUS_YEARLY_PHOTO_LIMIT,
+            }.get(active_plan, PRO_MONTHLY_PHOTO_LIMIT)
             cursor.execute(
-                "UPDATE studios SET photos_uploaded = photos_uploaded + 1 WHERE id = %s",
-                (studio_id,)
+                """
+                UPDATE studios
+                SET photos_uploaded = photos_uploaded + 1
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                RETURNING photos_uploaded
+                """,
+                (studio_id, paid_lim)
             )
+            if not cursor.fetchone():
+                conn.rollback()
+                raise HTTPException(status_code=403, detail="PLAN_LIMIT_REACHED")
 
         conn.commit()
     except HTTPException:
@@ -2510,7 +2558,25 @@ def upload_photo(
                 "message": "This photo was already uploaded for this event."
             }
 
-        if current_plan == "free":
+        if current_plan == "developer":
+            cursor.execute(
+                "UPDATE studios SET photos_uploaded = photos_uploaded + 1 WHERE id = %s",
+                (studio_id,)
+            )
+        elif current_plan == "event_149":
+            cursor.execute(
+                """
+                UPDATE studios
+                SET photos_uploaded = photos_uploaded + 1
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
+                RETURNING photos_uploaded
+                """,
+                (studio_id, EVENT_PASS_PHOTO_LIMIT)
+            )
+            if not cursor.fetchone():
+                conn.commit()
+                raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
+        elif current_plan == "free":
             cursor.execute(
                 """
                 UPDATE studios
@@ -2520,15 +2586,28 @@ def upload_photo(
                 """,
                 (studio_id, FREE_PHOTO_LIMIT)
             )
-            updated = cursor.fetchone()
-            if not updated:
+            if not cursor.fetchone():
                 conn.commit()
                 raise HTTPException(status_code=403, detail="FREE_LIMIT_REACHED")
         else:
+            paid_lim = {
+                "pro": PRO_MONTHLY_PHOTO_LIMIT,
+                "pro_yearly": PRO_YEARLY_PHOTO_LIMIT,
+                "plus_monthly": PLUS_MONTHLY_PHOTO_LIMIT,
+                "plus_yearly": PLUS_YEARLY_PHOTO_LIMIT,
+            }.get(current_plan, PRO_MONTHLY_PHOTO_LIMIT)
             cursor.execute(
-                "UPDATE studios SET photos_uploaded = photos_uploaded + 1 WHERE id = %s",
-                (studio_id,)
+                """
+                UPDATE studios
+                SET photos_uploaded = photos_uploaded + 1
+                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                RETURNING photos_uploaded
+                """,
+                (studio_id, paid_lim)
             )
+            if not cursor.fetchone():
+                conn.commit()
+                raise HTTPException(status_code=403, detail="PLAN_LIMIT_REACHED")
 
         conn.commit()
     except HTTPException:
@@ -2817,6 +2896,93 @@ def create_payment_order(
         raise HTTPException(status_code=500, detail="Payment initialization failed. Please try again.")
 
 
+
+def _send_payment_confirmation_email_async(studio_id: str, plan_key: str, order_id: str, payment_id: str):
+    """Send a branded Royal Midnight Gold payment confirmation email to the studio's registered email in a background thread."""
+    def _worker():
+        try:
+            PLAN_META = {
+                "event_149": ("Single Event Pass", "₹149", "500 AI Photos · 1 Event · 30 Days Validity"),
+                "pro": ("Pro Monthly Plan", "₹699", "3,000 AI Photos/mo · Unlimited Events · Custom QR Logo"),
+                "monthly": ("Pro Monthly Plan", "₹699", "3,000 AI Photos/mo · Unlimited Events · Custom QR Logo"),
+                "pro_yearly": ("Pro Yearly Plan", "₹4,999", "21,000 AI Photos/yr · Unlimited Events · Custom QR Logo"),
+                "yearly": ("Pro Yearly Plan", "₹4,999", "21,000 AI Photos/yr · Unlimited Events · Custom QR Logo"),
+                "plus_monthly": ("Studio Plus Monthly", "₹1,499", "6,500 AI Photos/mo · White-Label QR · Priority Support"),
+                "plus_yearly": ("Studio Plus Yearly", "₹11,999", "45,000 AI Photos/yr · White-Label QR · Priority Support"),
+                "addon_199": ("Photo Booster (+1,000)", "₹199", "+1,000 Bonus AI Photo Credits added to your account"),
+                "addon_849": ("Photo Booster (+5,000)", "₹849", "+5,000 Bonus AI Photo Credits added to your account"),
+            }
+            plan_label, amount_str, benefit_str = PLAN_META.get(
+                (plan_key or "").strip().lower(),
+                ("WinLens Studio Plan", "Paid", "Your account has been upgraded"),
+            )
+            c = get_db_connection()
+            try:
+                cur = c.cursor()
+                cur.execute("SELECT COALESCE(name, 'Studio'), email FROM studios WHERE id = %s", (studio_id,))
+                row = cur.fetchone()
+            finally:
+                c.close()
+            if not row or not row[1]:
+                return
+            studio_name, to_email = str(row[0] or "Studio"), str(row[1]).strip()
+            if not _try_reserve_daily_email("payment_receipt", DAILY_PAYMENT_EMAIL_CAP):
+                logger.info(f"Payment receipt email deferred (daily cap reached) for order {order_id}")
+                return
+            subject = f"Payment Confirmed — {plan_label} Active on WinLens Studio"
+            text_body = (
+                f"Hi {studio_name},\n\n"
+                f"Congratulations! Your payment of {amount_str} was successful.\n"
+                f"Plan / Pack: {plan_label}\n"
+                f"Benefits: {benefit_str}\n"
+                f"Order ID: {order_id}\n"
+                f"Payment ID: {payment_id}\n\n"
+                f"Open your Dashboard: https://winlens.online\n"
+                f"Need help? Reply to support@winlens.online\n\n"
+                f"— WinLens Studio (Built in Tamil Nadu)"
+            )
+            safe_name = html_lib.escape(studio_name)
+            order_id_safe = html_lib.escape(str(order_id))
+            payment_id_safe = html_lib.escape(str(payment_id))
+            html_body = f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:0;background:#0f172a;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;">
+  <div style="max-width:520px;margin:24px auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
+    <div style="background:#0f172a;padding:24px 28px;text-align:center;border-bottom:3px solid #c9922a;">
+      <div style="color:#fbbf24;font-size:12px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;">WinLens Studio</div>
+      <div style="display:inline-block;margin:14px auto 8px;width:52px;height:52px;line-height:52px;border-radius:50%;background:#10b981;color:#ffffff;font-size:26px;font-weight:800;">&#10003;</div>
+      <h1 style="margin:4px 0 4px;color:#ffffff;font-size:22px;">Congratulations!</h1>
+      <p style="margin:0;color:#cbd5e1;font-size:14px;">Your payment was successful</p>
+    </div>
+    <div style="padding:24px 28px;color:#1e293b;font-size:14px;line-height:1.6;">
+      <p style="margin:0 0 14px;">Hi <strong>{safe_name}</strong>, your <strong>{plan_label}</strong> is now live!</p>
+      <div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:14px 16px;margin-bottom:18px;">
+        <div style="font-size:15px;font-weight:700;color:#0f172a;margin-bottom:4px;">{plan_label} &mdash; {amount_str}</div>
+        <div style="font-size:13px;color:#92400e;">{benefit_str}</div>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:20px;">
+        <tr><td style="padding:6px 0;color:#64748b;border-bottom:1px solid #f1f5f9;">Order ID</td><td style="padding:6px 0;text-align:right;font-family:monospace;border-bottom:1px solid #f1f5f9;">{order_id_safe}</td></tr>
+        <tr><td style="padding:6px 0;color:#64748b;">Payment ID</td><td style="padding:6px 0;text-align:right;font-family:monospace;">{payment_id_safe}</td></tr>
+      </table>
+      <div style="text-align:center;margin:20px 0;">
+        <a href="https://winlens.online" style="display:inline-block;background:#c9922a;color:#ffffff;text-decoration:none;font-weight:700;padding:12px 28px;border-radius:8px;font-size:14px;">Open Dashboard &rarr;</a>
+      </div>
+      <p style="margin:18px 0 0;font-size:12px;color:#64748b;text-align:center;">Questions? Email <a href="mailto:support@winlens.online" style="color:#b45309;">support@winlens.online</a> &bull; Built in Tamil Nadu</p>
+    </div>
+  </div>
+</body></html>"""
+            sent = _send_winlens_email(to_email, subject, html_body, text_body)
+            if not sent:
+                _refund_daily_email("payment_receipt")
+                logger.warning(f"Payment receipt email failed for order {order_id}; quota refunded.")
+        except Exception as e:
+            logger.warning(f"Payment receipt email error for order {order_id}: {e}")
+
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except Exception as e:
+        logger.warning(f"Could not start payment email thread: {e}")
+
+
 def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
     """Atomically redeems a paid order exactly once using the server-stored plan_duration."""
     conn = get_db_connection()
@@ -2850,6 +3016,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 (add_cnt, studio_id)
             )
             conn.commit()
+            _send_payment_confirmation_email_async(studio_id, db_plan_duration, order_id, payment_id)
             return db_plan_duration
 
         REDEEM_MAP = {
@@ -2867,10 +3034,21 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
         plan_rank = {"free": 0, "event_149": 1, "pro": 2, "pro_yearly": 3, "plus_monthly": 4, "plus_yearly": 5, "developer": 99}
         if cur_plan == new_db_plan:
-            cursor.execute(
-                f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
-                (new_db_plan, studio_id)
-            )
+            if new_db_plan == "event_149":
+                cursor.execute(
+                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = COALESCE(event_pass_bonus_photos, 0) + 500, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+                    (new_db_plan, studio_id)
+                )
+                cursor.execute(
+                    "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
+                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC LIMIT 1)",
+                    (studio_id,)
+                )
+            else:
+                cursor.execute(
+                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, photos_uploaded = 0, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
+                    (new_db_plan, studio_id)
+                )
         elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
             logger.warning(f"Skipped accidental downgrade for studio {studio_id}: keeping {cur_plan} instead of {new_db_plan}")
             record_error(
@@ -2884,10 +3062,21 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 fix_hint="Verify payment in Razorpay and manually extend or refund this studio.",
             )
         else:
-            cursor.execute(
-                f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
-                (new_db_plan, studio_id)
-            )
+            if new_db_plan == "event_149":
+                cursor.execute(
+                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
+                    (new_db_plan, studio_id)
+                )
+                cursor.execute(
+                    "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
+                    "WHERE id = (SELECT id FROM events WHERE studio_id = %s ORDER BY created_at DESC LIMIT 1)",
+                    (studio_id,)
+                )
+            else:
+                cursor.execute(
+                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
+                    (new_db_plan, studio_id)
+                )
         # Referral reward trigger: ONLY on ₹699+ qualifying paid plans (NOT free, NOT ₹149 event pass)
         if new_db_plan in REFERRAL_QUALIFYING_PLANS:
             cursor.execute(
@@ -2906,6 +3095,7 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                     (REFERRER_BONUS_PHOTOS, referrer_id)
                 )
         conn.commit()
+        _send_payment_confirmation_email_async(studio_id, db_plan_duration, order_id, payment_id)
         return db_plan_duration
     except HTTPException:
         conn.rollback()
@@ -3341,34 +3531,39 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     plan_type = plan_type.strip().lower()
     email = email.strip().lower()
     if plan_type not in ("free", "event_149", "pro", "pro_yearly", "developer", "plus_monthly", "plus_yearly"):
-        raise HTTPException(status_code=400, detail="plan_type must be free, pro, pro_yearly, plus_monthly, plus_yearly or developer")
+        raise HTTPException(status_code=400, detail="plan_type must be free, event_149, pro, pro_yearly, plus_monthly, plus_yearly or developer")
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         if plan_type in ('free', 'developer'):
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_expiry = NULL WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE email = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
             dur = "Lifetime" if plan_type == 'free' else "No Expiry"
         elif plan_type == 'event_149':
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE email = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
+            )
+            cursor.execute(
+                "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
+                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE email = %s LIMIT 1) ORDER BY created_at DESC LIMIT 1)",
+                (email,)
             )
             dur = "30 Days"
         elif plan_type in ('plus_yearly', 'pro_yearly'):
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
             dur = "1 Year"
         else:
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
@@ -3810,7 +4005,7 @@ def admin_get_error_logs():
                 "studio_id": p[1],
                 "studio_name": p[2],
                 "plan_duration": p[3],
-                "amount_inr": round((p[4] or 0) / 100.0, 2) if (p[4] or 0) >= 10000 else (p[4] or 0),
+                "amount_inr": round((p[4] or 0) / 100.0, 2),
                 "status": p[5] or "created",
                 "created_at": p[6] or "",
             })
