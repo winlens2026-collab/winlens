@@ -20,10 +20,11 @@ import bcrypt
 import jwt
 import requests as http_requests
 from cryptography.fernet import Fernet
-from PIL import Image
+from PIL import Image, ImageOps
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 import cloudinary
 import cloudinary.api
@@ -92,6 +93,17 @@ async def monitor_slow_requests(request: Request, call_next):
             fix_hint="Check Neon DB cold start, Cloudinary API speed, AWS Rekognition latency, or Render free-tier wake-up.",
         )
     return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Log exact missing/invalid fields on HTTP 422 so upload/form errors show immediately in journalctl."""
+    errs = [
+        {"loc": list(e.get("loc", [])), "msg": e.get("msg", ""), "type": e.get("type", "")}
+        for e in (exc.errors() or [])
+    ]
+    logger.warning(f"422 ValidationError {request.method} {request.url.path} -> {errs}")
+    return JSONResponse(status_code=422, content={"detail": errs})
 
 
 @app.exception_handler(Exception)
@@ -229,6 +241,8 @@ def _resolve_valid_referrer(cursor, ref_code: str, new_canonical_email: str, new
 def _photo_limit_for_plan(plan_type: str, bonus_credits: int = 0, event_pass_bonus: int = 0) -> int:
     p = (plan_type or "free").strip().lower()
     b = bonus_credits or 0
+    if p == "developer":
+        return 1_000_000 + b
     if p == "event_149":
         return EVENT_PASS_PHOTO_LIMIT + b + (event_pass_bonus or 0)
     if p == "pro":
@@ -274,9 +288,11 @@ _SECRET_PATTERNS = [
     (re.compile(r"postgres(?:ql)?://[^\s'\"]+", re.I), "postgresql://[REDACTED]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.I), "Bearer [REDACTED]"),
     (re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"), "[JWT_REDACTED]"),
-    (re.compile(r"(api[_-]?secret|password|passwd|secret[_-]?key|x-admin-key|admin[_-]?key|access[_-]?token|authorization)\s*[:=]\s*['\"]?[^\s'\",;}]+", re.I), r"\1=[REDACTED]"),
+    (re.compile(r"(api[_-]?secret|api[_-]?key|id[_-]?token|password|passwd|secret[_-]?key|x-admin-key|admin[_-]?key|access[_-]?token|authorization)['\"]?\s*[:=]\s*['\"]?[^\s'\",;}]+", re.I), r"\1=[REDACTED]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[AWS_KEY_REDACTED]"),
     (re.compile(r"rzp_(?:live|test)_[A-Za-z0-9]+"), "[RZP_KEY_REDACTED]"),
+    (re.compile(r"\bre_[A-Za-z0-9_]{20,}\b"), "[RESEND_KEY_REDACTED]"),
+    (re.compile(r"(reset_token|razorpay_signature|otp)\s*[:=]\s*['\"]?[^\s'\",;&}]+", re.I), r"\1=[REDACTED]"),
 ]
 
 
@@ -800,7 +816,7 @@ class PooledConn:
                 self._conn.rollback()
             except Exception:
                 pass
-            self._pool.putconn(self._conn)
+            self._pool.putconn(self._conn, close=bool(getattr(self._conn, 'closed', 0)))
     def __del__(self):
         try:
             self.close()
@@ -820,6 +836,9 @@ def _create_db_pool():
     )
 
 
+_db_pool_lock = threading.Lock()
+
+
 def get_db_connection():
     global _db_pool
     if not DATABASE_URL:
@@ -827,7 +846,9 @@ def get_db_connection():
     last_err = None
     for attempt in range(3):
         if _db_pool is None or getattr(_db_pool, "closed", False):
-            _db_pool = _create_db_pool()
+            with _db_pool_lock:
+                if _db_pool is None or getattr(_db_pool, "closed", False):
+                    _db_pool = _create_db_pool()
         conn = None
         try:
             conn = _db_pool.getconn()
@@ -1011,6 +1032,8 @@ def init_db():
     for idx_stmt in [
         "CREATE INDEX IF NOT EXISTS idx_event_photos_hash ON event_photos(event_id, photo_hash)",
         "CREATE INDEX IF NOT EXISTS idx_photo_favorites_event ON photo_favorites(event_id)",
+        "CREATE INDEX IF NOT EXISTS idx_photo_faces_event_face ON photo_faces(event_id, face_id)",
+        "CREATE INDEX IF NOT EXISTS idx_photo_faces_event_url ON photo_faces(event_id, photo_url)",
     ]:
         try:
             cursor.execute(idx_stmt)
@@ -1044,6 +1067,18 @@ def init_db():
         conn.rollback()
         logger.warning(f"canonical_email backfill warning: {ce_err}")
 
+    # Enforce unique canonical_email to prevent concurrent alias signup races
+    try:
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_studios_canonical_email "
+            "ON studios (canonical_email) "
+            "WHERE canonical_email IS NOT NULL AND canonical_email <> ''"
+        )
+        conn.commit()
+    except Exception as idx_err:
+        conn.rollback()
+        logger.warning(f"idx_studios_canonical_email warning: {idx_err}")
+
     # Backfill referral_code for existing studios
     try:
         cursor.execute("SELECT id FROM studios WHERE referral_code IS NULL OR referral_code = ''")
@@ -1075,7 +1110,6 @@ def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
                 "UPDATE studios SET plan_type = 'free', plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE id = %s",
                 (studio_id,)
             )
-            conn.commit()
             return "free"
     return plan_type
 
@@ -1085,12 +1119,19 @@ def compute_photo_hash(file_bytes: bytes) -> str:
 
 
 def compress_image(file_bytes: bytes, max_bytes: int = 4500000) -> bytes:
-    if len(file_bytes) <= max_bytes:
-        return file_bytes
+    """Ensure image is JPEG/PNG (AWS Rekognition compatible) and <= max_bytes."""
     try:
+        is_jpeg_or_png = (
+            file_bytes.startswith(b"\xff\xd8\xff")
+            or file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        )
+        if is_jpeg_or_png and len(file_bytes) <= max_bytes:
+            return file_bytes
         img = Image.open(io.BytesIO(file_bytes))
+        img = ImageOps.exif_transpose(img)
         img = img.convert("RGB")
-        img.thumbnail((1920, 1920), Image.LANCZOS)
+        if len(file_bytes) > max_bytes:
+            img.thumbnail((1920, 1920), Image.LANCZOS)
         quality = 85
         while quality >= 20:
             output = io.BytesIO()
@@ -1196,7 +1237,7 @@ def is_valid_event_r2_url(photo_url: str, event_id: str) -> bool:
         expected_prefix = f"{base_path}/events/{event_id}/"
         if not parsed.path.startswith(expected_prefix):
             return False
-        if ".." in parsed.path:
+        if ".." in parsed.path or "%2e" in parsed.path.lower():
             return False
         return True
     except Exception:
@@ -1209,6 +1250,28 @@ def r2_delete_object_by_url(photo_url: str) -> bool:
         return False
     get_r2_client().delete_object(Bucket=R2_BUCKET, Key=key)
     return True
+
+
+def r2_get_download_url(photo_url: str, expires_in: int = 3600) -> str:
+    """Return a presigned R2 GET URL with Content-Disposition: attachment for direct download."""
+    key = extract_r2_key_from_url(photo_url)
+    if not key or not is_r2_configured():
+        return photo_url
+    try:
+        filename = key.rsplit("/", 1)[-1] or "photo.jpg"
+        safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', filename)
+        return get_r2_client().generate_presigned_url(
+            ClientMethod="get_object",
+            Params={
+                "Bucket": R2_BUCKET,
+                "Key": key,
+                "ResponseContentDisposition": f'attachment; filename="{safe_name}"',
+            },
+            ExpiresIn=expires_in,
+        )
+    except Exception as e:
+        logger.warning(f"R2 presigned download URL failed: {e}")
+        return photo_url
 
 
 def r2_delete_event_prefix(event_id: str) -> int:
@@ -1284,8 +1347,10 @@ def rekognition_search_faces_by_image(collection_id: str, selfie_bytes: bytes) -
         error_code = e.response["Error"]["Code"]
         if error_code == "InvalidParameterException":
             return []
-        print(f"Search faces error: {e}")
-        raise HTTPException(status_code=500, detail=f"Face search failed: {e}")
+        if error_code == "InvalidImageFormatException":
+            raise HTTPException(status_code=400, detail="Unsupported image format. Please upload a valid JPEG or PNG selfie.")
+        logger.warning(f"Search faces error ({error_code}): {e}")
+        raise HTTPException(status_code=500, detail="Face search failed. Please try a different selfie.")
 
 
 def rekognition_delete_collection(collection_id: str):
@@ -1379,6 +1444,7 @@ def send_signup_otp(
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 100:
         raise HTTPException(status_code=400, detail="Studio name must be between 1 and 100 characters.")
+    validate_password_length(password)
     _validate_strong_password(password)
     clean_email = email.strip().lower()
     if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", clean_email):
@@ -1505,7 +1571,7 @@ def register_studio(
                 detail="Invalid Cloudinary credentials. Please check your Cloud Name, API Key and API Secret."
             )
 
-    plan = "pro" if (DEVELOPER_CODE and developer_code == DEVELOPER_CODE) else "free"
+    plan = "pro" if (DEVELOPER_CODE and hmac.compare_digest(developer_code.encode("utf-8"), DEVELOPER_CODE.encode("utf-8"))) else "free"
     hashed_pw = hash_password(password)
     encrypted_secret = encrypt_api_secret(api_secret) if has_cloudinary else ""
     conn = get_db_connection()
@@ -1604,6 +1670,7 @@ def studio_login(request: Request, email: str = Form(...), password: str = Form(
         conn.commit()
 
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
+    conn.commit()
     conn.close()
 
     token = create_access_token(studio_id, "studio", {"name": studio_name})
@@ -1668,6 +1735,7 @@ def studio_google_auth(request: Request, credential: str = Form(...), referral_c
         if studio:
             studio_id, studio_name, _, photos_uploaded, expiry_str, c_name, a_key, a_secret, bonus_credits, custom_qr_logo, event_pass_bonus = studio
             active_plan = check_and_sync_plan(cursor, conn, studio_id)
+            conn.commit()
             cloudinary_connected = bool(c_name and a_key and a_secret)
         else:
             if is_disposable_email(email):
@@ -1774,6 +1842,7 @@ def _compute_studio_r2_usage(studio_id: str) -> dict:
     cursor = conn.cursor()
     try:
         active_plan_key = check_and_sync_plan(cursor, conn, studio_id)
+        conn.commit()
         cursor.execute("SELECT id FROM events WHERE studio_id = %s", (studio_id,))
         event_ids = [r[0] for r in cursor.fetchall()]
     finally:
@@ -2081,6 +2150,7 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
     conn = get_db_connection()
     cursor = conn.cursor()
     active_plan = check_and_sync_plan(cursor, conn, studio_id)
+    conn.commit()
     cursor.execute(
         """
         SELECT e.id, e.name, e.client_email,
@@ -2089,7 +2159,7 @@ def get_studio_events(studio_id: str, auth: dict = Depends(require_studio)):
                COALESCE(e.event_date, '') AS event_date,
                e.created_at
         FROM events e WHERE e.studio_id=%s
-        ORDER BY e.id DESC
+        ORDER BY e.created_at DESC NULLS LAST
         """,
         (studio_id,)
     )
@@ -2133,6 +2203,7 @@ def create_event(
     try:
         lim_cur = lim_conn.cursor()
         active_plan = check_and_sync_plan(lim_cur, lim_conn, studio_id)
+        lim_conn.commit()
         if active_plan in ("free", "event_149"):
             max_ev = FREE_EVENT_LIMIT if active_plan == "free" else EVENT_PASS_EVENT_LIMIT
             lim_cur.execute("SELECT COUNT(*) FROM events WHERE studio_id = %s", (studio_id,))
@@ -2273,6 +2344,7 @@ def get_upload_signature(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
+        conn.commit()
         if active_plan != "developer" and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0):
             err_code = "FREE_LIMIT_REACHED" if active_plan in ("free", "event_149") else "PLAN_LIMIT_REACHED"
             raise HTTPException(status_code=403, detail=err_code)
@@ -2299,6 +2371,8 @@ def is_valid_event_cloudinary_url(photo_url: str, cloud_name: str, prefix: str) 
             return False
         parsed = urlparse(photo_url)
         if parsed.scheme != "https" or parsed.hostname != "res.cloudinary.com":
+            return False
+        if ".." in parsed.path or "%2e" in parsed.path.lower():
             return False
         expected_prefix = f"/{cloud_name}/image/upload/"
         if not parsed.path.startswith(expected_prefix):
@@ -2346,6 +2420,7 @@ def get_r2_upload_url(
             return {"status": "duplicate", "url": existing[0]}
 
         active_plan = check_and_sync_plan(cursor, conn, studio_id)
+        conn.commit()
         if active_plan != "developer" and (photos_uploaded or 0) >= _photo_limit_for_plan(active_plan, bonus_credits or 0, event_pass_bonus or 0):
             err_code = "FREE_LIMIT_REACHED" if active_plan in ("free", "event_149") else "PLAN_LIMIT_REACHED"
             raise HTTPException(status_code=403, detail=err_code)
@@ -2706,33 +2781,40 @@ def delete_single_photo(
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
-        if is_valid_event_r2_url(photo_url, event_id):
-            r2_delete_object_by_url(photo_url)
-        elif c_name and a_key and a_secret and is_valid_event_cloudinary_url(photo_url, c_name, prefix):
-            a_secret = decrypt_api_secret(a_secret)
-            start_index = photo_url.find(prefix)
-            public_id = photo_url[start_index:].rsplit('.', 1)[0]
-            cloudinary.uploader.destroy(public_id, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
-        else:
+        is_r2 = is_valid_event_r2_url(photo_url, event_id)
+        is_cld = (not is_r2) and bool(c_name and a_key and a_secret and is_valid_event_cloudinary_url(photo_url, c_name, prefix))
+        if not is_r2 and not is_cld:
             raise HTTPException(status_code=400, detail="Invalid photo URL for this event")
 
         cursor.execute("SELECT collection_id FROM events WHERE id=%s", (event_id,))
         ev_col = cursor.fetchone()
         cursor.execute("SELECT face_id FROM photo_faces WHERE event_id=%s AND photo_url=%s AND face_id IS NOT NULL", (event_id, photo_url))
         face_ids_to_del = [r[0] for r in cursor.fetchall()]
+
+        # DB-first delete; do NOT decrement photos_uploaded so deleting photos cannot bypass AI/plan quotas
+        cursor.execute("DELETE FROM photo_faces WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        cursor.execute("DELETE FROM event_photos WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
+        conn.commit()
+
+        # Best-effort external storage & Rekognition cleanup after DB commit
+        try:
+            if is_r2:
+                r2_delete_object_by_url(photo_url)
+            else:
+                dec_secret = decrypt_api_secret(a_secret)
+                start_index = photo_url.find(prefix)
+                public_id = photo_url[start_index:].rsplit('.', 1)[0]
+                cloudinary.uploader.destroy(public_id, cloud_name=c_name, api_key=a_key, api_secret=dec_secret)
+        except Exception as st_err:
+            logger.warning(f"Storage delete warning after DB commit ({event_id}): {st_err}")
+
         if ev_col and ev_col[0] and face_ids_to_del:
             try:
                 rekognition_client.delete_faces(CollectionId=ev_col[0], FaceIds=face_ids_to_del[:4096])
             except Exception as re_err:
-                print(f"Rekognition delete_faces warning: {re_err}")
+                logger.warning(f"Rekognition delete_faces warning: {re_err}")
 
-        cursor.execute("DELETE FROM photo_faces WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
-        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
-        cursor.execute("DELETE FROM event_photos WHERE event_id=%s AND photo_url=%s", (event_id, photo_url))
-        if cursor.rowcount > 0:
-            cursor.execute("UPDATE studios SET photos_uploaded = GREATEST(photos_uploaded - 1, 0) WHERE id = %s", (studio_id,))
-
-        conn.commit()
         return {"status": "success", "message": "Photo deleted successfully"}
     except HTTPException:
         raise
@@ -2782,18 +2864,25 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
         if studio_id != auth["sub"]:
             raise HTTPException(status_code=403, detail="Unauthorized")
 
-        cursor.execute("SELECT COUNT(*) FROM event_photos WHERE event_id=%s", (event_id,))
-        photo_count_row = cursor.fetchone()
-        photos_in_event = photo_count_row[0] if photo_count_row else 0
+        # DB-first delete; do NOT decrement photos_uploaded so deleting events cannot bypass plan/AI quotas
+        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s", (event_id,))
+        cursor.execute("DELETE FROM photo_faces WHERE event_id=%s", (event_id,))
+        cursor.execute("DELETE FROM event_photos WHERE event_id=%s", (event_id,))
+        cursor.execute("DELETE FROM events WHERE id=%s", (event_id,))
+        conn.commit()
 
+        # Best-effort external cleanup after DB commit
         if collection_id:
-            rekognition_delete_collection(collection_id)
+            try:
+                rekognition_delete_collection(collection_id)
+            except Exception as rk_err:
+                logger.warning(f"Rekognition cleanup warning for event {event_id}: {rk_err}")
 
         if is_r2_configured():
             try:
                 r2_delete_event_prefix(event_id)
             except Exception as r2_err:
-                print(f"R2 cleanup warning for event {event_id}: {r2_err}")
+                logger.warning(f"R2 cleanup warning for event {event_id}: {r2_err}")
 
         if c_name and a_key and a_secret:
             try:
@@ -2801,20 +2890,9 @@ def delete_event(event_id: str, auth: dict = Depends(require_studio)):
                     del_res = cloudinary.api.delete_resources_by_prefix(prefix, cloud_name=c_name, api_key=a_key, api_secret=a_secret)
                     if not (isinstance(del_res, dict) and del_res.get("partial")):
                         break
-            except Exception as e:
-                print(f"Cloudinary cleanup warning for event {event_id}: {e}")
+            except Exception as cl_err:
+                logger.warning(f"Cloudinary cleanup warning for event {event_id}: {cl_err}")
 
-        if photos_in_event > 0:
-            cursor.execute(
-                "UPDATE studios SET photos_uploaded = GREATEST(photos_uploaded - %s, 0) WHERE id = %s",
-                (photos_in_event, studio_id)
-            )
-
-        cursor.execute("DELETE FROM photo_favorites WHERE event_id=%s", (event_id,))
-        cursor.execute("DELETE FROM photo_faces WHERE event_id=%s", (event_id,))
-        cursor.execute("DELETE FROM event_photos WHERE event_id=%s", (event_id,))
-        cursor.execute("DELETE FROM events WHERE id=%s", (event_id,))
-        conn.commit()
         return {"status": "success", "message": "Event deleted successfully"}
     except HTTPException:
         raise
@@ -2870,6 +2948,7 @@ def create_payment_order(
     try:
         chk_cur = chk_conn.cursor()
         active_plan = check_and_sync_plan(chk_cur, chk_conn, studio_id)
+        chk_conn.commit()
         if clean_plan in ("addon_199", "addon_849"):
             if active_plan not in ("pro", "pro_yearly", "plus_monthly", "plus_yearly", "developer"):
                 raise HTTPException(
@@ -3042,15 +3121,17 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             "plus_yearly": ("plus_yearly", "1 year"),
         }
         new_db_plan, interval = REDEEM_MAP.get(db_plan_duration, ("pro", "1 month"))
-        cursor.execute("SELECT plan_type FROM studios WHERE id = %s", (studio_id,))
-        cur_plan_row = cursor.fetchone()
-        cur_plan = (cur_plan_row[0] if cur_plan_row else "free") or "free"
+        cursor.execute("SELECT COALESCE(event_pass_bonus_photos, 0) FROM studios WHERE id = %s FOR UPDATE", (studio_id,))
+        _evb_row = cursor.fetchone()
+        cur_ev_bonus = int(_evb_row[0] or 0) if _evb_row else 0
+        cur_plan = check_and_sync_plan(cursor, conn, studio_id) or "free"
         plan_rank = {"free": 0, "event_149": 1, "pro": 2, "pro_yearly": 3, "plus_monthly": 4, "plus_yearly": 5, "developer": 99}
+        downgrade_skipped = False
         if cur_plan == new_db_plan:
             if new_db_plan == "event_149":
                 cursor.execute(
-                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = COALESCE(event_pass_bonus_photos, 0) + 500, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' WHERE id = %s",
-                    (new_db_plan, studio_id)
+                    "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = COALESCE(event_pass_bonus_photos, 0) + 500, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + (%s)::interval WHERE id = %s",
+                    (new_db_plan, interval, studio_id)
                 )
                 cursor.execute(
                     "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
@@ -3060,14 +3141,15 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
             else:
                 base_cap = _photo_limit_for_plan(new_db_plan, 0, 0)
                 cursor.execute(
-                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, "
-                    f"bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)), "
-                    f"photos_uploaded = 0, "
-                    f"plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + INTERVAL '{interval}' "
-                    f"WHERE id = %s",
-                    (new_db_plan, base_cap, studio_id)
+                    "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, "
+                    "bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)), "
+                    "photos_uploaded = 0, "
+                    "plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + (%s)::interval "
+                    "WHERE id = %s",
+                    (new_db_plan, base_cap, interval, studio_id)
                 )
         elif plan_rank.get(cur_plan, 0) > plan_rank.get(new_db_plan, 0):
+            downgrade_skipped = True
             logger.warning(f"Skipped accidental downgrade for studio {studio_id}: keeping {cur_plan} instead of {new_db_plan}")
             record_error(
                 layer="API",
@@ -3082,8 +3164,8 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
         else:
             if new_db_plan == "event_149":
                 cursor.execute(
-                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
-                    (new_db_plan, studio_id)
+                    "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, plan_expiry = CURRENT_TIMESTAMP + (%s)::interval WHERE id = %s",
+                    (new_db_plan, interval, studio_id)
                 )
                 cursor.execute(
                     "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
@@ -3091,12 +3173,15 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                     (studio_id,)
                 )
             else:
+                cur_base_cap = _photo_limit_for_plan(cur_plan, 0, cur_ev_bonus)
                 cursor.execute(
-                    f"UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '{interval}' WHERE id = %s",
-                    (new_db_plan, studio_id)
+                    "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, "
+                    "bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)), "
+                    "photos_uploaded = 0, plan_expiry = CURRENT_TIMESTAMP + (%s)::interval WHERE id = %s",
+                    (new_db_plan, cur_base_cap, interval, studio_id)
                 )
         # Referral reward trigger: ONLY on ₹699+ qualifying paid plans (NOT free, NOT ₹149 event pass)
-        if new_db_plan in REFERRAL_QUALIFYING_PLANS:
+        if not downgrade_skipped and new_db_plan in REFERRAL_QUALIFYING_PLANS:
             cursor.execute(
                 "SELECT referred_by, COALESCE(referral_rewarded, FALSE) FROM studios WHERE id = %s FOR UPDATE",
                 (studio_id,)
@@ -3113,7 +3198,10 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                     (REFERRER_BONUS_PHOTOS, referrer_id)
                 )
         conn.commit()
-        _send_payment_confirmation_email_async(studio_id, db_plan_duration, order_id, payment_id)
+        _LIVE_PAYMENTS_CACHE["ts"] = 0.0
+        _LIVE_PAYMENTS_CACHE["data"] = None
+        if not downgrade_skipped:
+            _send_payment_confirmation_email_async(studio_id, db_plan_duration, order_id, payment_id)
         return db_plan_duration
     except HTTPException:
         conn.rollback()
@@ -3192,7 +3280,7 @@ async def razorpay_webhook(request: Request):
         raw_body,
         hashlib.sha256,
     ).hexdigest()
-    if not signature or not _hmac.compare_digest(expected, signature):
+    if not signature or not _hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8")):
         record_error(
             layer="API",
             severity="warning",
@@ -3239,7 +3327,9 @@ async def razorpay_webhook(request: Request):
         return {"status": "ignored", "reason": "unknown_order"}
 
     db_studio_id, db_amount = order_row
-    if amount_paid is not None and db_amount is not None:
+    if db_amount is not None:
+        if amount_paid is None:
+            raise HTTPException(status_code=400, detail="Missing payment amount")
         try:
             if int(amount_paid) != int(db_amount):
                 record_error(
@@ -3303,24 +3393,31 @@ def get_all_photos(event_id: str, auth: dict = Depends(require_client_or_studio)
     try:
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT e.studio_id, e.name, e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.plan_type
+            SELECT e.studio_id, e.name, e.cloudinary_prefix, s.cloud_name, s.api_key, s.api_secret, s.plan_type, e.created_at
             FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = %s
         ''', (event_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Event not found")
 
-        studio_id, event_name, prefix, c_name, a_key, a_secret, plan_type = row
+        studio_id, event_name, prefix, c_name, a_key, a_secret, plan_type, ev_created_at = row
         a_secret = decrypt_api_secret(a_secret)
         if auth["role"] == "client" and auth["sub"] != event_id:
             raise HTTPException(status_code=403, detail="Unauthorized event access")
         if auth["role"] == "studio" and auth["sub"] != studio_id:
             raise HTTPException(status_code=403, detail="Unauthorized studio access")
 
+        plan_type = check_and_sync_plan(cursor, conn, studio_id)
+        conn.commit()
+        if auth["role"] == "client":
+            is_exp, _ = _is_free_event_expired(ev_created_at, plan_type)
+            if is_exp:
+                raise HTTPException(status_code=403, detail="This event gallery has expired. Please contact the studio.")
+
         cursor.execute("SELECT photo_url FROM event_photos WHERE event_id = %s ORDER BY created_at DESC NULLS LAST", (event_id,))
         photos = [r[0] for r in cursor.fetchall()]
 
-        if not photos:  # legacy fallback
+        if not photos and c_name and a_key and a_secret:  # legacy Cloudinary fallback
             if plan_type in ('pro', 'pro_yearly', 'plus_monthly', 'plus_yearly', 'developer'):
                 next_cursor = None
                 for _ in range(10):
@@ -3411,6 +3508,7 @@ def get_guest_event_info(event_id: str):
         conn.close()
         raise HTTPException(status_code=404, detail="Event not found")
     active_plan = check_and_sync_plan(cursor, conn, row[3])
+    conn.commit()
     conn.close()
     is_exp, days_left = _is_free_event_expired(row[2], active_plan)
     return {
@@ -3434,6 +3532,7 @@ def guest_search(request: Request, event_id: str = Form(...), selfie: UploadFile
         conn.close()
         raise HTTPException(status_code=404, detail="Event or Collection not found")
     active_plan = check_and_sync_plan(cursor, conn, row[2])
+    conn.commit()
     conn.close()
     is_exp, _ = _is_free_event_expired(row[1], active_plan)
     if is_exp:
@@ -3461,7 +3560,12 @@ def guest_search(request: Request, event_id: str = Form(...), selfie: UploadFile
 
     photos = []
     for url in photo_urls:
-        download_url = url.replace("/upload/", "/upload/fl_attachment/")
+        if "res.cloudinary.com/" in url and "/upload/" in url:
+            download_url = url.replace("/upload/", "/upload/fl_attachment/")
+        elif extract_r2_key_from_url(url):
+            download_url = r2_get_download_url(url)
+        else:
+            download_url = url
         photos.append({"preview": url, "download": download_url})
 
     return {"status": "success", "photos": photos}
@@ -3503,7 +3607,7 @@ def admin_get_studios():
             COALESCE(duplicate_ip_flag, FALSE),
             COALESCE(referral_code, ''),
             COALESCE(referral_count, 0)
-        FROM studios ORDER BY id DESC
+        FROM studios ORDER BY created_at DESC NULLS LAST
     """)
     studios = cursor.fetchall()
     conn.close()
@@ -3555,33 +3659,33 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
     try:
         if plan_type in ('free', 'developer'):
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
             dur = "Lifetime" if plan_type == 'free' else "No Expiry"
         elif plan_type == 'event_149':
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
             cursor.execute(
                 "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
-                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE email = %s LIMIT 1) ORDER BY created_at DESC NULLS LAST LIMIT 1)",
+                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE LOWER(email) = %s LIMIT 1) ORDER BY created_at DESC NULLS LAST LIMIT 1)",
                 (email,)
             )
             dur = "30 Days"
         elif plan_type in ('plus_yearly', 'pro_yearly'):
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
             dur = "1 Year"
         else:
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE email = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
@@ -3593,6 +3697,8 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
         new_exp = row[0]
         conn.commit()
         return {"status": "success", "plan": plan_type, "plan_duration": dur, "expiry_date": new_exp}
+    except HTTPException:
+        raise
     except Exception as e:
         conn.rollback()
         record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
@@ -3610,7 +3716,7 @@ def admin_extend_days(email: str = Form(...), days: int = Form(...)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT plan_type FROM studios WHERE email = %s", (email,))
+        cursor.execute("SELECT plan_type FROM studios WHERE LOWER(email) = %s", (email,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Studio not found")
@@ -3620,8 +3726,8 @@ def admin_extend_days(email: str = Form(...), days: int = Form(...)):
         cursor.execute(
             """
             UPDATE studios
-            SET plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + make_interval(days => %s)
-            WHERE email = %s
+            SET plan_warned_5d = FALSE, plan_expiry = GREATEST(COALESCE(plan_expiry, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) + make_interval(days => %s)
+            WHERE LOWER(email) = %s
             RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')
             """,
             (days, email)
@@ -3654,7 +3760,7 @@ def admin_add_bonus_credits(email: str = Form(...), credits: int = Form(...)):
             """
             UPDATE studios
             SET bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) + %s)
-            WHERE email = %s
+            WHERE LOWER(email) = %s
             RETURNING COALESCE(bonus_photo_credits, 0)
             """,
             (credits, email)
@@ -3685,7 +3791,7 @@ def admin_reset_bonus_credits(email: str = Form(...)):
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "UPDATE studios SET bonus_photo_credits = 0 WHERE email = %s RETURNING COALESCE(bonus_photo_credits, 0)",
+            "UPDATE studios SET bonus_photo_credits = 0 WHERE LOWER(email) = %s RETURNING COALESCE(bonus_photo_credits, 0)",
             (email,)
         )
         row = cursor.fetchone()
@@ -3712,7 +3818,7 @@ def admin_delete_studio(email: str = Form(...)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id FROM studios WHERE email = %s", (email,))
+        cursor.execute("SELECT id FROM studios WHERE LOWER(email) = %s", (email,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Studio not found")
@@ -3721,22 +3827,31 @@ def admin_delete_studio(email: str = Form(...)):
         cursor.execute("SELECT id, collection_id FROM events WHERE studio_id = %s", (studio_id,))
         events = cursor.fetchall()
 
+        # DB-first commit so failed DB deletes never destroy live files/collections
         for ev in events:
-            ev_id, coll_id = ev[0], ev[1]
+            ev_id = ev[0]
             cursor.execute("DELETE FROM photo_favorites WHERE event_id = %s", (ev_id,))
             cursor.execute("DELETE FROM photo_faces WHERE event_id = %s", (ev_id,))
             cursor.execute("DELETE FROM event_photos WHERE event_id = %s", (ev_id,))
+
+        cursor.execute("DELETE FROM events WHERE studio_id = %s", (studio_id,))
+        cursor.execute("DELETE FROM studios WHERE id = %s", (studio_id,))
+        conn.commit()
+
+        # Best-effort external cleanup after DB commit
+        for ev in events:
+            ev_id, coll_id = ev[0], ev[1]
             if coll_id:
-                rekognition_delete_collection(coll_id)
+                try:
+                    rekognition_delete_collection(coll_id)
+                except Exception as _rk_err:
+                    logger.warning(f"Rekognition cleanup failed while deleting studio {studio_id} event {ev_id}: {_rk_err}")
             if is_r2_configured():
                 try:
                     r2_delete_event_prefix(ev_id)
                 except Exception as _r2_err:
                     logger.warning(f"R2 cleanup failed while deleting studio {studio_id} event {ev_id}: {_r2_err}")
 
-        cursor.execute("DELETE FROM events WHERE studio_id = %s", (studio_id,))
-        cursor.execute("DELETE FROM studios WHERE id = %s", (studio_id,))
-        conn.commit()
         return {"status": "success", "message": "Studio and all related data deleted"}
     except HTTPException:
         raise
@@ -3755,7 +3870,7 @@ def admin_sync_photo_count(email: str = Form(...)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id FROM studios WHERE email = %s", (email,))
+        cursor.execute("SELECT id FROM studios WHERE LOWER(email) = %s", (email,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Studio not found")
@@ -3772,7 +3887,7 @@ def admin_sync_photo_count(email: str = Form(...)):
             (studio_id, studio_id)
         )
         actual_count = cursor.fetchone()[0]
-        cursor.execute("UPDATE studios SET photos_uploaded = %s WHERE id = %s", (actual_count, studio_id))
+        cursor.execute("UPDATE studios SET photos_uploaded = GREATEST(COALESCE(photos_uploaded, 0), %s) WHERE id = %s", (actual_count, studio_id))
         conn.commit()
         return {"status": "success", "new_count": actual_count}
     except HTTPException:
@@ -3794,13 +3909,13 @@ def admin_sync_all_photo_counts():
         cursor.execute(
             """
             UPDATE studios s
-            SET photos_uploaded = COALESCE((
+            SET photos_uploaded = GREATEST(COALESCE(photos_uploaded, 0), COALESCE((
                 SELECT COUNT(DISTINCT url) FROM (
                     SELECT photo_url AS url FROM event_photos ep JOIN events e ON ep.event_id = e.id WHERE e.studio_id = s.id
                     UNION
                     SELECT photo_url AS url FROM photo_faces pf JOIN events e ON pf.event_id = e.id WHERE e.studio_id = s.id
                 ) AS combined
-            ), 0)
+            ), 0))
             """
         )
         affected = cursor.rowcount
@@ -3826,7 +3941,7 @@ def admin_get_studio_photos(studio_id: str):
             FROM events e
             LEFT JOIN event_photos ep ON ep.event_id = e.id
             WHERE e.studio_id = %s
-            ORDER BY e.id DESC
+            ORDER BY e.created_at DESC NULLS LAST
             """,
             (studio_id,)
         )
@@ -4217,7 +4332,7 @@ def admin_get_live_payments(force: int = 0):
             FROM payment_orders p
             LEFT JOIN studios s ON s.id = p.studio_id
             ORDER BY p.created_at DESC
-            LIMIT 40
+            LIMIT 20
             """
         )
         for r in cur.fetchall():
@@ -4421,17 +4536,17 @@ def run_expiry_reminder_sweep() -> dict:
         cursor.execute(
             """
             SELECT e.id, e.name, s.name, s.email, COALESCE(s.plan_type, 'free'),
-                   GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
-                       (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day')
+                   GREATEST(1, CEIL(EXTRACT(EPOCH FROM (
+                       (e.created_at + INTERVAL '14 days')
                        - CURRENT_TIMESTAMP
                    )) / 86400.0))::int AS days_left
             FROM events e
             JOIN studios s ON s.id = e.studio_id
-            WHERE COALESCE(s.plan_type, 'free') IN ('free', 'event_149')
+            WHERE COALESCE(s.plan_type, 'free') = 'free'
               AND COALESCE(e.expiry_warned_5d, FALSE) = FALSE
               AND e.created_at IS NOT NULL
-              AND (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day') > CURRENT_TIMESTAMP
-              AND (e.created_at + (CASE WHEN COALESCE(s.plan_type,'free') = 'event_149' THEN 30 ELSE 14 END) * INTERVAL '1 day') <= CURRENT_TIMESTAMP + INTERVAL '5 days'
+              AND (e.created_at + INTERVAL '14 days') > CURRENT_TIMESTAMP
+              AND (e.created_at + INTERVAL '14 days') <= CURRENT_TIMESTAMP + INTERVAL '5 days'
             LIMIT 50
             """
         )
