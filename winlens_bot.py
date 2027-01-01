@@ -87,10 +87,10 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
 - Plans (2027 lineup):
   • Free Plan (₹0): 100 AI photos, 1 active event, 14 days validity (WinLens Free QR badge).
   • Single Event Pass (₹149 one-time): 500 AI photos, 1 event only, 30 days validity, 250 guest scans, clean QR poster.
-  • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB storage (hosted cloud rollout in Jan 2027).
-  • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 35 GB storage.
+  • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB built-in WinLens Cloud (R2) storage.
+  • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 100 GB built-in WinLens Cloud (R2) storage.
   • Studio Plus Monthly (₹1,499/mo): 6,500 AI photos, 3,200 guest scans, 90 GB storage.
-  • Studio Plus Yearly (₹11,999/yr): 45,000 AI photos, 22,500 guest scans, 100 GB storage.
+  • Studio Plus Yearly (₹11,999/yr): 45,000 AI photos, 22,500 guest scans, 250 GB built-in WinLens Cloud (R2) storage.
 - Optional Add-On Packs:
   • +1,000 AI Photos: ₹199
   • +5,000 AI Photos: ₹849
@@ -177,9 +177,9 @@ _FALLBACK_KB = [
         "• Free Plan: ₹0 (100 AI photos · 1 event · 14 days)\n"
         "• Single Event Pass: ₹149 one-time (500 AI photos · 1 event · 30 days)\n"
         "• Pro Monthly: ₹699/mo (3,000 AI photos, 1,500 scans, 35 GB)\n"
-        "• Pro Yearly: ₹4,999/yr (21,000 AI photos, 10,500 scans, 35 GB)\n"
+        "• Pro Yearly: ₹4,999/yr (21,000 AI photos, 10,500 scans, 100 GB)\n"
         "• Studio Plus Monthly: ₹1,499/mo (6,500 AI photos, 3,200 scans, 90 GB)\n"
-        "• Studio Plus Yearly: ₹11,999/yr (45,000 AI photos, 22,500 scans, 100 GB)\n\n"
+        "• Studio Plus Yearly: ₹11,999/yr (45,000 AI photos, 22,500 scans, 250 GB)\n\n"
         "Need help picking a plan? Email support@winlens.online.",
     ),
     (
