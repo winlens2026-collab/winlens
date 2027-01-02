@@ -21,6 +21,12 @@ import jwt
 import requests as http_requests
 from cryptography.fernet import Fernet
 from PIL import Image, ImageOps
+
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -359,7 +365,7 @@ def _send_telegram_alert(entry: dict):
         return
     _telegram_last_sent[fp] = now
     ep_key = (entry.get("endpoint") or "").strip()
-    if ep_key:
+    if ep_key and entry.get("error_type") not in ("DowngradeOrderPaid", "WebhookAmountMismatch"):
         with _error_mem_lock:
             _TELEGRAM_ACTIVE_CRITICAL[ep_key] = {
                 "layer": entry.get("layer", "BACKEND"),
@@ -843,7 +849,7 @@ def get_db_connection():
     global _db_pool
     if not DATABASE_URL:
         raise Exception("DATABASE_URL is not set!")
-    last_err = None
+    last_err = RuntimeError("Could not obtain an active DB connection")
     for attempt in range(3):
         if _db_pool is None or getattr(_db_pool, "closed", False):
             with _db_pool_lock:
@@ -1096,23 +1102,27 @@ init_db()
 
 
 def check_and_sync_plan(cursor, conn, studio_id: str) -> str:
-    """Checks if a Pro plan has expired and downgrades it to free automatically."""
-    cursor.execute("SELECT plan_type, plan_expiry FROM studios WHERE id = %s", (studio_id,))
+    """Checks if a paid plan has expired and downgrades it to free automatically."""
+    cursor.execute(
+        """
+        SELECT plan_type,
+               (plan_expiry IS NOT NULL AND CURRENT_TIMESTAMP > plan_expiry) AS is_expired
+        FROM studios
+        WHERE id = %s
+        """,
+        (studio_id,)
+    )
     row = cursor.fetchone()
     if not row:
         return "free"
-    plan_type, plan_expiry = row[0] or "free", row[1]
-    if plan_type in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") and plan_expiry is not None:
-        cursor.execute("SELECT CURRENT_TIMESTAMP > %s", (plan_expiry,))
-        expired = cursor.fetchone()[0]
-        if expired:
-            cursor.execute(
-                "UPDATE studios SET plan_type = 'free', plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE id = %s",
-                (studio_id,)
-            )
-            return "free"
+    plan_type, is_expired = row[0] or "free", bool(row[1])
+    if plan_type in ("event_149", "pro", "pro_yearly", "plus_monthly", "plus_yearly") and is_expired:
+        cursor.execute(
+            "UPDATE studios SET plan_type = 'free', plan_expiry = NULL, event_pass_bonus_photos = 0 WHERE id = %s",
+            (studio_id,)
+        )
+        return "free"
     return plan_type
-
 
 def compute_photo_hash(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
@@ -1633,7 +1643,7 @@ def register_studio(
             "studio_name": clean_name,
             "plan_type": plan,
             "photos_uploaded": 0,
-            "free_limit": FREE_PHOTO_LIMIT,
+            "free_limit": _photo_limit_for_plan(plan),
             "plan_expiry": None,
             "cloudinary_connected": has_cloudinary,
         }
@@ -1979,7 +1989,7 @@ def get_studio_me(auth: dict = Depends(require_studio)):
     if not ref_code_val:
         ref_code_val = _generate_referral_code(cursor)
         cursor.execute("UPDATE studios SET referral_code = %s WHERE id = %s", (ref_code_val, studio_id))
-        conn.commit()
+    conn.commit()
     conn.close()
     return {
         "status": "success",
@@ -2523,8 +2533,8 @@ def register_uploaded_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, EVENT_PASS_PHOTO_LIMIT)
@@ -2536,8 +2546,8 @@ def register_uploaded_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, FREE_PHOTO_LIMIT)
@@ -2555,8 +2565,8 @@ def register_uploaded_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, paid_lim)
@@ -2655,8 +2665,8 @@ def upload_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0) + COALESCE(event_pass_bonus_photos, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, EVENT_PASS_PHOTO_LIMIT)
@@ -2668,8 +2678,8 @@ def upload_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, FREE_PHOTO_LIMIT)
@@ -2687,8 +2697,8 @@ def upload_photo(
             cursor.execute(
                 """
                 UPDATE studios
-                SET photos_uploaded = photos_uploaded + 1
-                WHERE id = %s AND photos_uploaded < %s + COALESCE(bonus_photo_credits, 0)
+                SET photos_uploaded = COALESCE(photos_uploaded, 0) + 1
+                WHERE id = %s AND COALESCE(photos_uploaded, 0) < %s + COALESCE(bonus_photo_credits, 0)
                 RETURNING photos_uploaded
                 """,
                 (studio_id, paid_lim)
@@ -3176,9 +3186,9 @@ def _redeem_paid_order(order_id: str, studio_id: str, payment_id: str):
                 cur_base_cap = _photo_limit_for_plan(cur_plan, 0, cur_ev_bonus)
                 cursor.execute(
                     "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, "
-                    "bonus_photo_credits = GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)), "
+                    "bonus_photo_credits = CASE WHEN %s = 'free' THEN COALESCE(bonus_photo_credits, 0) ELSE GREATEST(0, COALESCE(bonus_photo_credits, 0) - GREATEST(0, COALESCE(photos_uploaded, 0) - %s)) END, "
                     "photos_uploaded = 0, plan_expiry = CURRENT_TIMESTAMP + (%s)::interval WHERE id = %s",
-                    (new_db_plan, cur_base_cap, interval, studio_id)
+                    (new_db_plan, cur_plan, cur_base_cap, interval, studio_id)
                 )
         # Referral reward trigger: ONLY on ₹699+ qualifying paid plans (NOT free, NOT ₹149 event pass)
         if not downgrade_skipped and new_db_plan in REFERRAL_QUALIFYING_PLANS:
@@ -3486,7 +3496,7 @@ def toggle_favorite(
             return {"status": "success", "is_favorite": False}
         else:
             cursor.execute(
-                "INSERT INTO photo_favorites (id, event_id, photo_url) VALUES (%s, %s, %s)",
+                "INSERT INTO photo_favorites (id, event_id, photo_url) VALUES (%s, %s, %s) ON CONFLICT (event_id, photo_url) DO NOTHING",
                 (uuid.uuid4().hex, event_id, photo_url)
             )
             conn.commit()
@@ -3561,7 +3571,7 @@ def guest_search(request: Request, event_id: str = Form(...), selfie: UploadFile
     photos = []
     for url in photo_urls:
         if "res.cloudinary.com/" in url and "/upload/" in url:
-            download_url = url.replace("/upload/", "/upload/fl_attachment/")
+            download_url = url.replace("/upload/", "/upload/fl_attachment/", 1)
         elif extract_r2_key_from_url(url):
             download_url = r2_get_download_url(url)
         else:
@@ -3663,34 +3673,41 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
+            row = cursor.fetchone()
             dur = "Lifetime" if plan_type == 'free' else "No Expiry"
         elif plan_type == 'event_149':
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE LOWER(email) = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, "
+                "plan_expiry = CURRENT_TIMESTAMP + INTERVAL '30 days' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
-            cursor.execute(
-                "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
-                "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE LOWER(email) = %s LIMIT 1) ORDER BY created_at DESC NULLS LAST LIMIT 1)",
-                (email,)
-            )
+            row = cursor.fetchone()
+            if row:
+                cursor.execute(
+                    "UPDATE events SET created_at = CURRENT_TIMESTAMP, expiry_warned_5d = FALSE "
+                    "WHERE id = (SELECT id FROM events WHERE studio_id = (SELECT id FROM studios WHERE LOWER(email) = %s LIMIT 1) ORDER BY created_at DESC NULLS LAST LIMIT 1)",
+                    (email,)
+                )
             dur = "30 Days"
         elif plan_type in ('plus_yearly', 'pro_yearly'):
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE LOWER(email) = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, "
+                "plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 year' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
+            row = cursor.fetchone()
             dur = "1 Year"
         else:
             cursor.execute(
-                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE LOWER(email) = %s "
+                "UPDATE studios SET plan_type = %s, plan_warned_5d = FALSE, event_pass_bonus_photos = 0, photos_uploaded = 0, "
+                "plan_expiry = CURRENT_TIMESTAMP + INTERVAL '1 month' WHERE LOWER(email) = %s "
                 "RETURNING TO_CHAR(plan_expiry AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD')",
                 (plan_type, email)
             )
+            row = cursor.fetchone()
             dur = "1 Month"
-        row = cursor.fetchone()
         if not row:
             conn.rollback()
             raise HTTPException(status_code=404, detail="Studio not found")
@@ -3701,12 +3718,11 @@ def admin_update_plan(email: str = Form(...), plan_type: str = Form(...)):
         raise
     except Exception as e:
         conn.rollback()
-        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="backend_route", method="POST")
+        record_error(exc=e, layer="BACKEND", severity="critical", endpoint="/api/admin/update-plan", method="POST")
         logger.exception("Internal server error")
         raise HTTPException(status_code=500, detail="Internal server error. Please try again.")
     finally:
         conn.close()
-
 
 @app.post("/api/admin/extend-days", dependencies=[Depends(verify_admin_key)])
 def admin_extend_days(email: str = Form(...), days: int = Form(...)):
@@ -4214,6 +4230,7 @@ def admin_get_error_logs():
 
 
 
+_LIVE_PAYMENTS_LOCK = threading.Lock()
 _LIVE_PAYMENTS_CACHE = {"ts": 0.0, "data": None}
 _LIVE_PAYMENTS_TTL = 60  # seconds — prevents Razorpay rate-limit spam on auto-poll
 
@@ -4309,8 +4326,11 @@ def _fetch_razorpay_order_live(order_row: dict) -> dict:
 @app.get("/api/admin/payments-live", dependencies=[Depends(verify_admin_key)])
 def admin_get_live_payments(force: int = 0):
     now_ts = time.time()
-    if not force and _LIVE_PAYMENTS_CACHE["data"] and (now_ts - _LIVE_PAYMENTS_CACHE["ts"]) < _LIVE_PAYMENTS_TTL:
-        cached_resp = dict(_LIVE_PAYMENTS_CACHE["data"])
+    with _LIVE_PAYMENTS_LOCK:
+        _cached_lp = _LIVE_PAYMENTS_CACHE["data"]
+        _cached_ts = _LIVE_PAYMENTS_CACHE["ts"]
+    if not force and _cached_lp and (now_ts - _cached_ts) < _LIVE_PAYMENTS_TTL:
+        cached_resp = dict(_cached_lp)
         cached_resp["cached"] = True
         return cached_resp
 
