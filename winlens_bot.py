@@ -39,6 +39,7 @@ router = APIRouter(prefix="/api/bot", tags=["WinLens Support Bot"])
 GEMINI_BOT_MODEL = os.getenv("GEMINI_BOT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
 GEMINI_TIMEOUT_SECONDS = 12
 MAX_MESSAGE_CHARS = 600
+MAX_HISTORY_CHARS = 1500
 MAX_HISTORY_TURNS = 6
 RATE_LIMIT_MAX_REQUESTS = 15
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -87,10 +88,10 @@ VERIFIED PUBLIC WINLENS STUDIO FACTS (only state facts from here):
 - Plans (2027 lineup):
   • Free Plan (₹0): 100 AI photos, 1 active event, 14 days validity (WinLens Free QR badge).
   • Single Event Pass (₹149 one-time): 500 AI photos, 1 event only, 30 days validity, 250 guest scans, clean QR poster.
-  • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB built-in WinLens Cloud (R2) storage.
-  • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 100 GB built-in WinLens Cloud (R2) storage.
+  • Pro Monthly (₹699/mo): 3,000 AI photos, 1,500 guest scans, 35 GB built-in WinLens Cloud storage.
+  • Pro Yearly (₹4,999/yr): 21,000 AI photos, 10,500 guest scans, 100 GB built-in WinLens Cloud storage.
   • Studio Plus Monthly (₹1,499/mo): 6,500 AI photos, 3,200 guest scans, 90 GB storage.
-  • Studio Plus Yearly (₹11,999/yr): 45,000 AI photos, 22,500 guest scans, 250 GB built-in WinLens Cloud (R2) storage.
+  • Studio Plus Yearly (₹11,999/yr): 45,000 AI photos, 22,500 guest scans, 250 GB built-in WinLens Cloud storage.
 - Optional Add-On Packs:
   • +1,000 AI Photos: ₹199
   • +5,000 AI Photos: ₹849
@@ -163,13 +164,39 @@ _ALLOWED_LANGS = {
 # Whole-word regex fallback KB (prevents accidental substring collisions)
 _FALLBACK_KB = [
     (
-        r"\b(logo|crop|cropper|zoom|brand|branding|white\s*-?\s*label|custom|poster)\b",
-        "Custom Studio QR Logo is LIVE now for Pro Studio & Studio Plus plans! 🎉\n"
-        "• Upload your PNG/JPG/WebP studio logo directly on the QR card.\n"
-        "• Interactive Circular Cropper: drag, zoom, pick background color (White / Dark Navy / Transparent).\n"
-        "• Re-edit anytime with 'Edit / Crop', reset to the WinLens logo anytime, and download crisp HD 1600×2160 posters.\n"
-        "• Synced across all your devices.\n"
-        "(Full white-label branding beyond QR logo is coming in an upcoming update.)",
+        r"\b(refund|cancel|policy)\b",
+        "WinLens includes a Free Plan (100 AI photos · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test everything before upgrading. Paid plans are non-refundable once activated (no cash refunds).",
+    ),
+    (
+        r"\b(referral|refer|bonus|invite)\b",
+        "When a referred studio subscribes to a ₹699+ plan (Pro / Studio Plus), the referrer studio earns +300 bonus photos and the new subscriber earns +500 bonus photos! (Free & ₹149 Event Pass do not count.)",
+    ),
+    (
+        r"\b(addon|add-on|topup|top-up|extra|pack|boost|credit|credits)\b",
+        "Optional Add-On Packs:\n"
+        "• +1,000 AI Photos: ₹199\n"
+        "• +5,000 AI Photos: ₹849\n"
+        "• +1,000 Guest Scans: ₹199\n"
+        "• +25 GB Storage: ₹199/mo\n\n"
+        "Note: Admin bonus credits apply to photo uploads only. Email support@winlens.online to activate.",
+    ),
+    (
+        r"\b(contact|support|help|email|mail|owner|aswin)\b",
+        "Reach WinLens Studio Support:\n• Email: support@winlens.online\n• Website: https://winlens.online",
+    ),
+    (
+        r"\b(quality|original|compress|compression|blur|resolution|hd|4k|download)\b",
+        "100% Original Quality! Guests download the exact same original-quality file the studio uploaded — zero compression loss. QR posters also download in crisp HD 1600×2160 PNG.",
+    ),
+    (
+        r"\b(password|forgot|reset|signin|sign\s*-?\s*in|login|cant\s+login|can't\s+login)\b",
+        "Forgot your Studio password? Click 'Forgot password?' on the Studio Login page and enter your registered studio email to receive a one-time reset link (valid for 15 minutes).\n"
+        "• Forgot your registered email too? Email support@winlens.online.\n"
+        "• Client forgot their event gallery password? Reset it directly from your Studio Dashboard.",
+    ),
+    (
+        r"\b(free\s*trial|trial|ilavasam|free\s*plan)\b",
+        "Yes! WinLens offers a Free Plan (₹0 · 100 AI photos · 1 event · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test the full workflow before upgrading. Custom studio QR logos unlock on Pro & Studio Plus.",
     ),
     (
         r"\b(price|pricing|plan|plans|cost|rate|evlo|evalo|charge|monthly|yearly|pro|plus|package|wedding|marriage)\b",
@@ -183,44 +210,24 @@ _FALLBACK_KB = [
         "Need help picking a plan? Email support@winlens.online.",
     ),
     (
-        r"\b(free\s*trial|trial|ilavasam|free\s*plan)\b",
-        "Yes! WinLens offers a Free Plan (₹0 · 100 AI photos · 1 event · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test the full workflow before upgrading. Custom studio QR logos unlock on Pro & Studio Plus.",
+        r"\b(logo|crop|cropper|zoom|brand|branding|white\s*-?\s*label|custom|poster)\b",
+        "Custom Studio QR Logo is LIVE now for Pro Studio & Studio Plus plans!\n"
+        "• Upload your PNG/JPG/WebP studio logo directly on the QR card.\n"
+        "• Interactive Circular Cropper: drag, zoom, pick background color (White / Dark Navy / Transparent).\n"
+        "• Re-edit anytime with 'Edit / Crop', reset to the WinLens logo anytime, and download crisp HD 1600×2160 posters.\n"
+        "• Synced across all your devices.\n"
+        "(Full white-label branding beyond QR logo is coming in an upcoming update.)",
     ),
     (
-        r"\b(how|work|works|selfie|qr|guest|scan|eppadi|epdi|app|login)\b",
+        r"\b(how|work|works|selfie|qr|guest|scan|eppadi|epdi|app)\b",
         "How WinLens Works (3 steps):\n"
         "1. Studio uploads event photos.\n"
         "2. Share the built-in HD QR poster (1600×2160) or event link at the venue.\n"
         "3. Guests open the link (no app, no login), take one quick selfie, and find & download their photos with Fast AI Face Search!",
     ),
     (
-        r"\b(quality|original|compress|compression|blur|resolution|hd|4k|download)\b",
-        "100% Original Quality! Guests download the exact same original-quality file the studio uploaded — zero compression loss. QR posters also download in crisp HD 1600×2160 PNG.",
-    ),
-    (
-        r"\b(addon|add-on|topup|top-up|extra|pack|boost|credit|credits)\b",
-        "Optional Add-On Packs:\n"
-        "• +1,000 AI Photos: ₹199\n"
-        "• +5,000 AI Photos: ₹849\n"
-        "• +1,000 Guest Scans: ₹199\n"
-        "• +25 GB Storage: ₹199/mo\n\n"
-        "Note: Admin bonus credits apply to photo uploads only. Email support@winlens.online to activate.",
-    ),
-    (
-        r"\b(referral|refer|bonus|invite)\b",
-        "When a referred studio subscribes to a ₹699+ plan (Pro / Studio Plus), the referrer studio earns +300 bonus photos and the new subscriber earns +500 bonus photos! (Free & ₹149 Event Pass do not count.)",
-    ),
-    (
-        r"\b(contact|support|help|email|mail|owner|aswin)\b",
-        "Reach WinLens Studio Support:\n• Email: support@winlens.online\n• Website: https://winlens.online",
-    ),
-    (
         r"\b(hi+|hello+|hey+|vanakkam|namaste)\b",
-        "Vanakkam! Welcome to WinLens Studio. Ask me about plans, free trial, built-in QR posters, custom studio logo cropper, original photo quality, or support!",
-    ),
-    (
-        r"\b(refund|cancel|policy)\b",
-        "WinLens includes a Free Plan (100 AI photos · 14 days) and a ₹149 Single Event Pass (500 AI photos · 30 days) so you can test everything before upgrading. Paid plans are non-refundable once activated (no cash refunds).",
+        "Vanakkam! Welcome to WinLens Studio. Ask me about plans, free trial, QR selfie search, custom studio logo cropper, original photo quality, or support!",
     ),
 ]
 
@@ -241,7 +248,7 @@ _DEFAULT_FALLBACK = (
 # ---------------------------------------------------------------------------
 class ChatTurn(BaseModel):
     role: str = Field(..., description="'user' or 'assistant'")
-    text: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
+    text: str = Field(..., min_length=1, max_length=MAX_HISTORY_CHARS)
 
 
 class BotChatRequest(BaseModel):
@@ -356,13 +363,28 @@ def _call_gemini_sync(
     contents: List[Dict[str, Any]] = []
     for turn in history[-MAX_HISTORY_TURNS:]:
         role = "model" if turn.role.lower() in ("assistant", "model", "bot") else "user"
-        txt = (turn.text or "").strip()[:MAX_MESSAGE_CHARS]
-        if txt:
+        txt = (turn.text or "").strip()[:MAX_HISTORY_CHARS]
+        if not txt:
+            continue
+        if not contents and role == "model":
+            continue
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += f"\n\n{txt}"
+        else:
             contents.append({"role": role, "parts": [{"text": txt}]})
+
+    # Guard against frontend accidentally including current user_msg at end of history
+    if contents and contents[-1]["role"] == "user":
+        last_txt = contents[-1]["parts"][0]["text"].strip()
+        if last_txt == user_msg.strip():
+            contents.pop()
 
     # Attach lightweight language anchor to the latest user turn (never shown to user)
     anchored_user_msg = f"{user_msg}\n\n[Reply ONLY in: {target_lang}.]"
-    contents.append({"role": "user", "parts": [{"text": anchored_user_msg}]})
+    if contents and contents[-1]["role"] == "user":
+        contents[-1]["parts"][0]["text"] += f"\n\n{anchored_user_msg}"
+    else:
+        contents.append({"role": "user", "parts": [{"text": anchored_user_msg}]})
 
     payload = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -392,7 +414,7 @@ def _call_gemini_sync(
                 data = resp.json()
                 candidates = data.get("candidates") or []
                 if candidates:
-                    parts = candidates[0].get("content", {}).get("parts") or []
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
                     text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
                     if text:
                         _set_diag("ai", model=model, status=200, err=None)
