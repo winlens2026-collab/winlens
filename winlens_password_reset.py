@@ -23,7 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html as html_lib
+import logging
 import os
+
+logger = logging.getLogger("winlens.password_reset")
 import re
 import secrets
 import threading
@@ -103,6 +107,9 @@ def _get_client_ip(request: Request) -> str:
     fwd = request.headers.get("X-Forwarded-For")
     if fwd:
         return fwd.split(",")[0].strip()
+    x_real = request.headers.get("X-Real-IP")
+    if x_real:
+        return x_real.strip()
     return request.client.host if (request.client and request.client.host) else "unknown"
 
 
@@ -110,6 +117,10 @@ def _allow_hit(buckets: Dict[str, Deque[float]], key: str, max_hits: int) -> boo
     now = time.monotonic()
     cutoff = now - LIMIT_WINDOW_SECONDS
     with _rate_lock:
+        if len(buckets) > 1000:
+            stale_keys = [k for k, v in buckets.items() if not v or v[-1] < cutoff]
+            for k in stale_keys:
+                buckets.pop(k, None)
         q = buckets.setdefault(key, deque())
         while q and q[0] < cutoff:
             q.popleft()
@@ -132,7 +143,7 @@ def _provider_name() -> str:
 
 
 def _build_reset_email_html(studio_name: str, reset_url: str) -> str:
-    safe_name = (studio_name or "Studio Owner").replace("<", "").replace(">", "")
+    safe_name = html_lib.escape(studio_name or "Studio Owner")
     return f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
       <div style="background:#0f172a;padding:20px 24px;border-bottom:3px solid #c9922a;">
@@ -232,9 +243,19 @@ class ForgotPasswordRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=200)
 
 
+def _validate_strong_password(password: str) -> None:
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters long.")
+    if not re.search(r"[A-Z]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 capital letter (A-Z).")
+    if not re.search(r"[0-9]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 number (0-9).")
+    if not re.search(r"[^A-Za-z0-9]", password):
+        raise HTTPException(status_code=400, detail="Password must include at least 1 special character (!@#$%&*).")
+
 class ResetPasswordRequest(BaseModel):
     token: str = Field(..., min_length=20, max_length=200)
-    new_password: str = Field(..., min_length=6, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=72)
 
 
 # ---------------------------------------------------------------------------
@@ -343,12 +364,13 @@ async def reset_password(body: ResetPasswordRequest, request: Request) -> Dict[s
 
     raw_token = body.token.strip()
     new_pwd = body.new_password
-    if len(new_pwd) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    _validate_strong_password(new_pwd)
 
     await asyncio.to_thread(_ensure_table)
     token_hash = _hash_token(raw_token)
-    new_hash = _hash_password(new_pwd)
+    if len(new_pwd.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password must be 72 characters or fewer.")
+    new_hash = await asyncio.to_thread(_hash_password, new_pwd)
 
     def _consume_token_and_update() -> bool:
         conn = _get_db_conn()
@@ -372,6 +394,10 @@ async def reset_password(body: ResetPasswordRequest, request: Request) -> Dict[s
                 return False
             studio_id = row[0]
             cur.execute("UPDATE studios SET password = %s WHERE id = %s", (new_hash, studio_id))
+            if cur.rowcount == 0:
+                conn.rollback()
+                cur.close()
+                return False
             conn.commit()
             cur.close()
             return True
